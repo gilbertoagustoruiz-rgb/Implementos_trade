@@ -22,3 +22,20 @@ def test_calculo(client,items,code,total):
     r=client.post("/api/calcular",auth=("admin","test-only"),json={"dni":"01234567","contexto":"ENTREGA","items":items})
     assert r.status_code==code
     if total is not None: assert r.json()["total"]==total
+
+
+def test_parse_lists():
+    from app import parse_promotores
+    result=parse_promotores([[" COORDINADOR ","Nombre","CADENAS","DOCUMENTO"],["C","P","T","01234567"],["C","Q","T","12345678"],["C","","T",""]])
+    assert result["coordinadores"]==["C"]
+    assert result["cadenas"]==["T"]
+    assert len(result["promotores"])==2
+    assert result["promotores"][0]["dni"]=="01234567"
+
+def test_lists_protected(client):
+    assert client.get("/api/listas").status_code==401
+
+def test_missing_headers():
+    from app import parse_promotores
+    with pytest.raises(ValueError):
+        parse_promotores([["NOMBRE"]])
