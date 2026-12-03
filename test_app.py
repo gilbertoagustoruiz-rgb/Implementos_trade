@@ -39,3 +39,15 @@ def test_missing_headers():
     from app import parse_promotores
     with pytest.raises(ValueError):
         parse_promotores([["NOMBRE"]])
+
+
+@pytest.mark.parametrize("changes", [{"cadena":"RIPLEY"},{"motivo":"Inventado"},{"dni":"99999999"},{"coordinador":"Otro"},{"items":[{"indice":0,"cantidad":1,"talla":"99"}]}])
+def test_full_reject(changes):
+    from app import CargoCompleto, validar_completo
+    from fastapi import HTTPException
+    payload=dict(dni="01234567",contexto="ENTREGA",coordinador="C",nombre="P",cadena="TOTTUS",motivo="Otro",items=[{"indice":0,"cantidad":1,"talla":"34"}])
+    datos={"cadenas":["TOTTUS","RIPLEY"],"promotores":[{"dni":"01234567","nombre":"P","coordinador":"C"}]}
+    assert validar_completo(CargoCompleto(**payload),datos)==42
+    payload.update(changes)
+    with pytest.raises(HTTPException):
+        validar_completo(CargoCompleto(**payload),datos)
