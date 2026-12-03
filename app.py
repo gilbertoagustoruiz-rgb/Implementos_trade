@@ -47,8 +47,10 @@ def calcular(c):
         _,precio,entrega,devolucion=CATALOGO[i.indice]
         if not 1<=i.cantidad<=(entrega if c.contexto=="ENTREGA" else devolucion):
             raise HTTPException(422,"Cantidad inválida")
-        if i.indice<7 and i.talla.strip().lower() in ("","ninguno"):
-            raise HTTPException(422,"Talla obligatoria")
+        if i.indice<7 and i.talla not in tallas(i.indice):
+            raise HTTPException(422,"Talla inválida")
+        if i.indice>=7 and i.talla:
+            raise HTTPException(422,"Este implemento no requiere talla")
         total+=precio*i.cantidad
     return total
 @app.get("/health")
@@ -159,3 +161,41 @@ def listas():
         raise
     except Exception:
         raise HTTPException(502,"No se pudo leer INFORMACION")
+
+
+CANALES={"TOTTUS":"AUTO","FALABELLA":"TXD","RIPLEY":"TXD","PLAZA VEA":"AUTO","OECHSLE":"TXD","CENCOSUD":"AUTO","ESTILOS":"TXD","CONECTA":"AUTO","SODIMAC":"AUTO","HIRAOKA":"TXD"}
+PERMITIDOS={"AUTO":{0,1,2,3,8,9,10,11,12},"TXD":{4,5,6,7,8,9}}
+MOTIVOS={"Personal Nuevo (Menos de 1 mes de haber ingresado)","Cambio de cadena","Reposición por Pérdida","Devolucion de uniforme","Deteriorado o Desgastado (Uso mayor a 6 meses)","Cese Laboral","Renovación de uniforme","Otro"}
+def tallas(i):
+    if i in (0,4): return {str(n) for n in range(28,45,2)}
+    if i==3: return {str(n) for n in range(36,46)}
+    return {"S","M","L","XL","XXL","XXXL"} if i<7 else set()
+
+from pydantic import Field
+class CargoCompleto(Cargo):
+    coordinador: str = Field(min_length=1,max_length=150)
+    nombre: str = Field(min_length=1,max_length=200)
+    cadena: str = Field(min_length=1,max_length=100)
+    motivo: str = Field(max_length=200)
+    observaciones: str = Field(default="",max_length=1000)
+
+def validar_completo(c, datos):
+    total=calcular(c)
+    canal=CANALES.get(normalizar(c.cadena))
+    if not canal or any(i.indice not in PERMITIDOS[canal] for i in c.items):
+        raise HTTPException(422,"Implementos no permitidos para la cadena")
+    if c.motivo not in MOTIVOS:
+        raise HTTPException(422,"Motivo inválido")
+    if normalizar(c.cadena) not in {normalizar(x) for x in datos["cadenas"]}:
+        raise HTTPException(422,"Cadena no registrada")
+    if not any(p["dni"]==c.dni and normalizar(p["nombre"])==normalizar(c.nombre) and normalizar(p["coordinador"])==normalizar(c.coordinador) for p in datos["promotores"]):
+        raise HTTPException(422,"Promotor, DNI o coordinador no coinciden")
+    return total
+
+@app.post("/api/validar-cargo",dependencies=[Depends(auth)])
+def validar_cargo(c:CargoCompleto):
+    try:
+        rows=google("sheets","v4").spreadsheets().values().get(spreadsheetId=os.environ["GOOGLE_SPREADSHEET_ID"],range="'INFORMACION'",valueRenderOption="FORMATTED_VALUE").execute().get("values",[])
+        return {"total":validar_completo(c,parse_promotores(rows)),"persistido":False}
+    except HTTPException: raise
+    except Exception: raise HTTPException(502,"No se pudo validar contra Google Sheets")
