@@ -369,3 +369,40 @@ def registrar_cargo(cargo: str=Form(...), cargo_id: str=Form(...), foto: UploadF
         except Exception:
             # Preserve potentially committed files after ambiguous network failures.
             raise HTTPException(502,"Registro no confirmado. Revisar evidencias con identificador "+uid+" antes de reintentar")
+
+
+@app.on_event("startup")
+def storage_smoke_test():
+    if os.getenv("RUN_STORAGE_SMOKE_TEST")!="true": return
+    import logging
+    from uuid import uuid4
+    from PIL import ImageDraw
+    uid=str(uuid4())
+    drive=google("drive","v3")
+    sheets=google("sheets","v4").spreadsheets()
+    sid=os.environ["GOOGLE_SPREADSHEET_ID"]
+    ids=[]
+    tab=None
+    try:
+        c=CargoCompleto(dni="00000000",contexto="ENTREGA",coordinador="PRUEBA TECNICA",nombre="PRUEBA TECNICA",cadena="TOTTUS",motivo="Otro",items=[{"indice":0,"cantidad":1,"talla":"34"}])
+        im=Image.new("RGB",(320,160),"white")
+        ImageDraw.Draw(im).line([(20,80),(90,20),(160,100),(290,40)],fill="black",width=5)
+        buf=BytesIO();im.save(buf,format="PNG");raw=buf.getvalue()
+        sig=evidencia(raw,True);evidencia(raw)
+        pdf=pdf_preliminar(c,sig,definitivo=True)
+        links=[]
+        for folder,kind,data,mime in [(os.environ["GOOGLE_PHOTOS_FOLDER_ID"],"foto",raw,"image/png"),(carpeta_firmas(drive),"firma",raw,"image/png"),(os.environ["GOOGLE_PDF_FOLDER_ID"],"pdf",pdf,"application/pdf")]:
+            file=subir_evidencia(drive,folder,"PRUEBA_TECNICA_"+uid+"_"+kind,data,mime,uid,kind)
+            ids.append(file["id"])
+            if drive.files().get_media(fileId=file["id"]).execute()!=data: raise RuntimeError("Contenido no coincide")
+            links.append("https://drive.google.com/open?id="+file["id"])
+        title="PRUEBA_TECNICA_"+uid[:8]
+        tab=sheets.batchUpdate(spreadsheetId=sid,body={"requests":[{"addSheet":{"properties":{"title":title,"gridProperties":{"rowCount":5,"columnCount":30}}}}]}).execute()["replies"][0]["addSheet"]["properties"]["sheetId"]
+        row=fila_cargo(c,"PRUEBA",links[2],links[0])
+        sheets.values().append(spreadsheetId=sid,range=title+"!A1:AD",valueInputOption="RAW",body={"values":[row]}).execute()
+        actual=sheets.values().get(spreadsheetId=sid,range=title+"!A1:AD1",valueRenderOption="UNFORMATTED_VALUE").execute()["values"][0]
+        if actual!=row: raise RuntimeError("Registro no coincide")
+        logging.warning("STORAGE_SMOKE_OK: PDF, foto, firma y 30 columnas verificados")
+    finally:
+        if tab is not None: sheets.batchUpdate(spreadsheetId=sid,body={"requests":[{"deleteSheet":{"sheetId":tab}}]}).execute()
+        for fid in ids: drive.files().update(fileId=fid,body={"trashed":True}).execute()
