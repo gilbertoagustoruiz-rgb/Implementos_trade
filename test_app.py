@@ -51,3 +51,22 @@ def test_full_reject(changes):
     payload.update(changes)
     with pytest.raises(HTTPException):
         validar_completo(CargoCompleto(**payload),datos)
+
+
+def test_evidence_and_pdf():
+    from app import evidencia,pdf_preliminar,CargoCompleto
+    from PIL import Image,ImageDraw
+    from io import BytesIO
+    from fastapi import HTTPException
+    im=Image.new("RGB",(300,100),"white")
+    b=BytesIO();im.save(b,format="PNG")
+    with pytest.raises(HTTPException): evidencia(b.getvalue(),True)
+    with pytest.raises(HTTPException): evidencia(b"invalid")
+    ImageDraw.Draw(im).line([(10,10),(80,80),(180,20)],fill="black",width=4)
+    b=BytesIO();im.save(b,format="PNG")
+    sig=evidencia(b.getvalue(),True)
+    c=CargoCompleto(dni="01234567",contexto="ENTREGA",coordinador="C",nombre="P",cadena="TOTTUS",motivo="Otro",items=[{"indice":0,"cantidad":1,"talla":"34"}])
+    assert pdf_preliminar(c,sig).startswith(b"%PDF-")
+
+def test_pdf_requires_auth(client):
+    assert client.post("/api/pdf-prueba").status_code==401
