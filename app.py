@@ -74,3 +74,56 @@ def check():
         raise
     except Exception:
         raise HTTPException(502,"No se pudo verificar Google")
+
+
+# OAuth setup: administrator only, no token persistence in application logs.
+from fastapi import Request
+from fastapi.responses import RedirectResponse, PlainTextResponse, FileResponse
+from urllib.parse import urlencode
+import httpx
+import hashlib
+import hmac
+import time
+
+REDIRECT_URI = "https://implementos-trade.onrender.com/oauth/google/callback"
+SCOPES = "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/spreadsheets"
+
+@app.get("/registro", dependencies=[Depends(auth)])
+def registro():
+    return FileResponse("static/registro.html", headers={"Cache-Control":"no-store"})
+
+@app.get("/oauth/google/start", dependencies=[Depends(auth)])
+def oauth_start():
+    if not os.getenv("GOOGLE_CLIENT_ID") or not os.getenv("GOOGLE_CLIENT_SECRET"):
+        raise HTTPException(503,"Credenciales OAuth pendientes")
+    state = secrets.token_urlsafe(32)
+    verifier = secrets.token_urlsafe(64)
+    import base64
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    url = "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode({
+        "client_id":os.environ["GOOGLE_CLIENT_ID"],"redirect_uri":REDIRECT_URI,
+        "response_type":"code","scope":SCOPES,"access_type":"offline",
+        "prompt":"consent","state":state,"code_challenge":challenge,"code_challenge_method":"S256"})
+    response = RedirectResponse(url)
+    response.set_cookie("oauth_setup",state+"."+verifier,max_age=600,secure=True,httponly=True,samesite="lax",path="/oauth/google/callback")
+    response.headers["Cache-Control"]="no-store"
+    return response
+
+@app.get("/oauth/google/callback", dependencies=[Depends(auth)])
+def oauth_callback(request: Request, code: str = "", state: str = ""):
+    cookie = request.cookies.get("oauth_setup","").split(".")
+    if len(cookie)!=2 or not code or not state or not secrets.compare_digest(cookie[0],state):
+        raise HTTPException(400,"Autorización inválida o vencida. Reinicia el proceso.")
+    try:
+        result = httpx.post("https://oauth2.googleapis.com/token",data={
+            "code":code,"client_id":os.environ["GOOGLE_CLIENT_ID"],
+            "client_secret":os.environ["GOOGLE_CLIENT_SECRET"],"redirect_uri":REDIRECT_URI,
+            "grant_type":"authorization_code","code_verifier":cookie[1]},timeout=20)
+        token = result.json().get("refresh_token") if result.is_success else None
+    except Exception:
+        token = None
+    if not token:
+        raise HTTPException(502,"Google no devolvió un refresh token. Reinicia la autorización.")
+    response = PlainTextResponse("Copia únicamente el valor de la siguiente línea en GOOGLE_REFRESH_TOKEN dentro de Render. No lo compartas.\n\n"+token,headers={"Cache-Control":"no-store, private","Pragma":"no-cache","Referrer-Policy":"no-referrer","X-Content-Type-Options":"nosniff"})
+    response.delete_cookie("oauth_setup",path="/oauth/google/callback",secure=True,httponly=True,samesite="lax")
+    return response
