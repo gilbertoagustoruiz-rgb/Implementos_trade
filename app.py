@@ -147,7 +147,7 @@ def parse_promotores(rows):
         p={k:str(row[i]).strip() if i<len(row) else "" for k,i in indices.items()}
         if p["nombre"]:
             result.append(p)
-    return {"promotores":result,"cadenas":sorted({p["cadena"] for p in result if p["cadena"]}),"coordinadores":sorted({p["coordinador"] for p in result if p["coordinador"]})}
+    return {"promotores":result, "cadenas":sorted({str(row[indices["cadena"]]).strip() for row in rows[1:] if len(row)>indices["cadena"] and str(row[indices["cadena"]]).strip()}),"coordinadores":sorted({p["coordinador"] for p in result if p["coordinador"]})}
 
 @app.get("/api/listas",dependencies=[Depends(auth)])
 def listas():
