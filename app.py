@@ -199,3 +199,80 @@ def validar_cargo(c:CargoCompleto):
         return {"total":validar_completo(c,parse_promotores(rows)),"persistido":False}
     except HTTPException: raise
     except Exception: raise HTTPException(502,"No se pudo validar contra Google Sheets")
+
+
+from io import BytesIO
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from fastapi import UploadFile, File, Form
+from fastapi.responses import Response
+from PIL import Image, ImageChops
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as PDFImage
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib import colors
+from xml.sax.saxutils import escape
+from pydantic import ValidationError
+
+def evidencia(raw, firma=False):
+    if not raw or len(raw)>8*1024*1024:
+        raise HTTPException(422,"Evidencia vacía o mayor a 8 MB")
+    try:
+        with Image.open(BytesIO(raw)) as im:
+            if im.format not in (("PNG",) if firma else ("PNG","JPEG","WEBP")) or im.width*im.height>16000000 or min(im.size)<32:
+                raise ValueError()
+            im.verify()
+        with Image.open(BytesIO(raw)) as im:
+            rgba=im.convert("RGBA")
+            white=Image.new("RGBA",rgba.size,"white")
+            white.alpha_composite(rgba)
+            rgb=white.convert("RGB")
+            if firma:
+                ink=rgb.convert("L").point(lambda p:255 if p<160 else 0)
+                if ink.histogram()[255]<40 or not ink.getbbox():
+                    raise ValueError()
+            else:
+                if not any(hi-lo>8 for lo,hi in rgb.getextrema()):
+                    raise ValueError()
+            out=BytesIO()
+            rgb.save(out,format="PNG" if firma else "JPEG",quality=90)
+            return out.getvalue()
+    except Exception:
+        raise HTTPException(422,"Firma vacía o inválida" if firma else "Fotografía inválida")
+
+def pdf_preliminar(c, firma):
+    out=BytesIO()
+    styles=getSampleStyleSheet()
+    doc=SimpleDocTemplate(out,pagesize=(595,842),leftMargin=40,rightMargin=40,topMargin=35,bottomMargin=35)
+    story=[Paragraph("BELOW TRADE | CARGO DE "+escape(c.contexto),styles["Title"]),Paragraph("VISTA PREVIA - NO REGISTRADO",styles["Heading2"])]
+    for label,value in [("Fecha",datetime.now(ZoneInfo("America/Lima")).strftime("%d/%m/%Y %H:%M")),("Promotor",c.nombre),("DNI",c.dni),("Coordinador",c.coordinador),("Cadena",c.cadena),("Motivo",c.motivo),("Observaciones",c.observaciones)]:
+        story.append(Paragraph("<b>"+label+":</b> "+escape(value),styles["BodyText"]))
+    story.append(Spacer(1,12))
+    rows=[["Implemento","Talla","Cantidad","P. unitario","Importe"]]
+    for i in c.items:
+        n,p,*_=CATALOGO[i.indice]
+        rows.append([Paragraph(escape(n),styles["BodyText"]),i.talla or "-",str(i.cantidad),f"S/ {p:.2f}",f"S/ {p*i.cantidad:.2f}"])
+    rows.append(["TOTAL","","","",f"S/ {calcular(c):.2f}"])
+    table=Table(rows,colWidths=[205,55,60,90,100],repeatRows=1)
+    table.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#173b60")),("TEXTCOLOR",(0,0),(-1,0),colors.white),("GRID",(0,0),(-1,-1),0.4,colors.lightgrey),("VALIGN",(0,0),(-1,-1),"MIDDLE"),("BOTTOMPADDING",(0,0),(-1,-1),7)]))
+    story.extend([table,Spacer(1,18),Paragraph("Firma manuscrita",styles["Heading3"])])
+    with Image.open(BytesIO(firma)) as im:
+        w,h=im.size
+    scale=min(300/w,100/h)
+    story.append(PDFImage(BytesIO(firma),width=w*scale,height=h*scale))
+    doc.build(story)
+    return out.getvalue()
+
+@app.post("/api/pdf-prueba",dependencies=[Depends(auth)])
+def pdf_prueba(cargo: str=Form(...), foto: UploadFile=File(...), firma: UploadFile=File(...)):
+    try:
+        c=CargoCompleto.model_validate_json(cargo)
+    except ValidationError:
+        raise HTTPException(422,"Datos del cargo inválidos")
+    evidencia(foto.file.read(8*1024*1024+1))
+    sig=evidencia(firma.file.read(8*1024*1024+1),True)
+    try:
+        rows=google("sheets","v4").spreadsheets().values().get(spreadsheetId=os.environ["GOOGLE_SPREADSHEET_ID"],range="'INFORMACION'",valueRenderOption="FORMATTED_VALUE").execute().get("values",[])
+        validar_completo(c,parse_promotores(rows))
+        return Response(pdf_preliminar(c,sig),media_type="application/pdf",headers={"Cache-Control":"no-store","Content-Disposition":"attachment; filename=cargo-prueba.pdf"})
+    except HTTPException: raise
+    except Exception: raise HTTPException(502,"No se pudo generar la vista previa")
