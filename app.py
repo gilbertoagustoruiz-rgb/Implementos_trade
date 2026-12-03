@@ -276,3 +276,46 @@ def pdf_prueba(cargo: str=Form(...), foto: UploadFile=File(...), firma: UploadFi
         return Response(pdf_preliminar(c,sig),media_type="application/pdf",headers={"Cache-Control":"no-store","Content-Disposition":"attachment; filename=cargo-prueba.pdf"})
     except HTTPException: raise
     except Exception: raise HTTPException(502,"No se pudo generar la vista previa")
+
+
+# Persistence primitives. Production writes remain gated until integration tests.
+from googleapiclient.http import MediaIoBaseUpload
+from uuid import UUID
+from threading import Lock
+registro_lock=Lock()
+REGISTRO="'REGISTRO DE CARGOS DIGITALES'"
+def fila_cargo(c, fecha, pdf_url, foto_url):
+    row=[fecha,c.contexto,c.nombre,c.coordinador,c.dni,c.cadena]
+    items={i.indice:i for i in c.items}
+    for n in range(13):
+        i=items.get(n)
+        row.append(i.cantidad if i else 0)
+        if n<7: row.append(i.talla if i else "")
+    return row+[c.motivo,pdf_url,calcular(c),foto_url]
+
+def subir_evidencia(drive, folder, nombre, raw, mime, cargo_id, tipo):
+    return drive.files().create(body={"name":nombre,"parents":[folder],"appProperties":{"cargo_id":cargo_id,"tipo":tipo}},media_body=MediaIoBaseUpload(BytesIO(raw),mimetype=mime,resumable=False),fields="id,webViewLink").execute()
+
+def carpeta_firmas(drive):
+    parent=os.environ["GOOGLE_PHOTOS_FOLDER_ID"]
+    result=drive.files().list(q=f"'{parent}' in parents and name = 'FIRMAS DIGITALES' and mimeType = 'application/vnd.google-apps.folder' and trashed = false",fields="files(id),nextPageToken",pageSize=100).execute()
+    files=result.get("files",[])
+    if len(files)>1 or result.get("nextPageToken"): raise HTTPException(409,"Carpeta de firmas ambigua")
+    if files: return files[0]["id"]
+    return drive.files().create(body={"name":"FIRMAS DIGITALES","mimeType":"application/vnd.google-apps.folder","parents":[parent]},fields="id").execute()["id"]
+
+@app.get("/api/cargos",dependencies=[Depends(auth)])
+def consultar_cargos(dni: str, limit: int=50):
+    if not re.fullmatch(r"[0-9]{8}",dni) or not 1<=limit<=100: raise HTTPException(422,"Filtro inválido")
+    try:
+        rows=google("sheets","v4").spreadsheets().values().get(spreadsheetId=os.environ["GOOGLE_SPREADSHEET_ID"],range=REGISTRO+"!A2:AD",valueRenderOption="FORMATTED_VALUE").execute().get("values",[])
+        result=[]
+        for idx,row in reversed(list(enumerate(rows,2))):
+            if len(row)<5 or str(row[4]).strip()!=dni: continue
+            row=row+[""]*max(0,30-len(row))
+            result.append({"fila":idx,"fecha":row[0],"tipo":row[1],"nombre":row[2],"coordinador":row[3],"dni":row[4],"cadena":row[5],"motivo":row[26],"pdf":row[27],"total":row[28],"foto":row[29]})
+            if len(result)>=limit: break
+        from fastapi.responses import JSONResponse
+        return JSONResponse({"cargos":result},headers={"Cache-Control":"no-store, private"})
+    except HTTPException: raise
+    except Exception: raise HTTPException(502,"No se pudo consultar el registro")
