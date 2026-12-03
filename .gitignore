@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+.venv/
+*.pdf
+*.docx
+credentials*.json
+token*.json
+.pytest_cache/
