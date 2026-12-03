@@ -319,3 +319,51 @@ def consultar_cargos(dni: str, limit: int=50):
         return JSONResponse({"cargos":result},headers={"Cache-Control":"no-store, private"})
     except HTTPException: raise
     except Exception: raise HTTPException(502,"No se pudo consultar el registro")
+
+
+def escritura_habilitada():
+    return os.getenv("ENABLE_CARGO_WRITES","").lower()=="true"
+
+@app.post("/api/cargos",dependencies=[Depends(auth)])
+def registrar_cargo(cargo: str=Form(...), cargo_id: str=Form(...), foto: UploadFile=File(...), firma: UploadFile=File(...)):
+    if not escritura_habilitada():
+        raise HTTPException(503,"Registro definitivo deshabilitado durante pruebas")
+    try:
+        uid=str(UUID(cargo_id))
+        c=CargoCompleto.model_validate_json(cargo)
+    except (ValueError,ValidationError):
+        raise HTTPException(422,"Identificador o cargo inválido")
+    rawfoto=foto.file.read(8*1024*1024+1)
+    rawfirma=firma.file.read(8*1024*1024+1)
+    evidencia(rawfoto)
+    sig=evidencia(rawfirma,True)
+    with registro_lock:
+        try:
+            sheets=google("sheets","v4").spreadsheets().values()
+            sid=os.environ["GOOGLE_SPREADSHEET_ID"]
+            rows=sheets.get(spreadsheetId=sid,range="'INFORMACION'").execute().get("values",[])
+            validar_completo(c,parse_promotores(rows))
+            headers=sheets.get(spreadsheetId=sid,range=REGISTRO+"!A1:AD1").execute().get("values",[])
+            if not headers or len(headers[0])!=30 or [normalizar(x) for x in headers[0][26:]]!=["MOTIVO","ENLACE PDF","TOTAL MONTO","FOTO DEL PROMOTOR"]:
+                raise HTTPException(409,"Estructura del registro incompatible")
+            drive=google("drive","v3")
+            existing=drive.files().list(q=f"trashed = false and appProperties has {{ key='cargo_id' and value='{uid}' }}",fields="files(id,name,appProperties),nextPageToken").execute()
+            if existing.get("files") or existing.get("nextPageToken"):
+                raise HTTPException(409,"Identificador ya utilizado; revisar cargo antes de reintentar")
+            # Store original bytes, not recompressed evidence.
+            with Image.open(BytesIO(rawfoto)) as im:
+                ext,mime={"JPEG":("jpg","image/jpeg"),"PNG":("png","image/png"),"WEBP":("webp","image/webp")}[im.format]
+            fecha=datetime.now(ZoneInfo("America/Lima")).strftime("%d/%m/%Y %H:%M:%S")
+            pdf=pdf_preliminar(c,sig,definitivo=True)
+            folder=carpeta_firmas(drive)
+            photo=subir_evidencia(drive,os.environ["GOOGLE_PHOTOS_FOLDER_ID"],uid+"."+ext,rawfoto,mime,uid,"foto")
+            signature=subir_evidencia(drive,folder,uid+".png",rawfirma,"image/png",uid,"firma")
+            document=subir_evidencia(drive,os.environ["GOOGLE_PDF_FOLDER_ID"],"CARGO_"+uid+".pdf",pdf,"application/pdf",uid,"pdf")
+            link=lambda x:x.get("webViewLink") or "https://drive.google.com/open?id="+x["id"]
+            row=fila_cargo(c,fecha,link(document),link(photo))
+            result=sheets.append(spreadsheetId=sid,range=REGISTRO+"!A:AD",valueInputOption="RAW",insertDataOption="INSERT_ROWS",body={"values":[row]}).execute()
+            return {"persistido":True,"cargo_id":uid,"pdf":link(document),"total":calcular(c),"rango":result.get("updates",{}).get("updatedRange")}
+        except HTTPException: raise
+        except Exception:
+            # Preserve potentially committed files after ambiguous network failures.
+            raise HTTPException(502,"Registro no confirmado. Revisar evidencias con identificador "+uid+" antes de reintentar")
