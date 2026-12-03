@@ -1,0 +1,24 @@
+from fastapi.testclient import TestClient
+from app import app
+import pytest
+@pytest.fixture
+def client(monkeypatch):
+    monkeypatch.setenv("APP_SECRET_KEY","test-only")
+    return TestClient(app)
+def test_health(client):
+    assert client.get("/health").json()["writes_enabled"] is False
+def test_auth(client):
+    assert client.get("/api/catalogo").status_code==401
+def test_catalog(client):
+    assert len(client.get("/api/catalogo",auth=("admin","test-only")).json())==13
+@pytest.mark.parametrize("items,code,total",[
+([{"indice":10,"cantidad":1}],200,17),
+([{"indice":11,"cantidad":3},{"indice":12,"cantidad":1}],200,131),
+([{"indice":0,"cantidad":2,"talla":"34"}],200,84),
+([{"indice":0,"cantidad":3,"talla":"34"}],422,None),
+([{"indice":0,"cantidad":1}],422,None),
+([{"indice":10,"cantidad":1},{"indice":10,"cantidad":1}],422,None)])
+def test_calculo(client,items,code,total):
+    r=client.post("/api/calcular",auth=("admin","test-only"),json={"dni":"01234567","contexto":"ENTREGA","items":items})
+    assert r.status_code==code
+    if total is not None: assert r.json()["total"]==total
