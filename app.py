@@ -55,7 +55,7 @@ def calcular(c):
     return total
 @app.get("/health")
 def health():
-    return {"status":"ok","mode":"staging","google_configured":all(os.getenv(k) for k in REQUIRED),"writes_enabled":False}
+    return {"status":"ok","mode":"staging","google_configured":all(os.getenv(k) for k in REQUIRED),"writes_enabled":escritura_habilitada()}
 @app.get("/",response_class=HTMLResponse)
 def home():
     return "<html lang='es'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Implementos Trade</title><h1>Implementos Trade</h1><p>Entorno de pruebas. Escritura de producción deshabilitada.</p></html>"
@@ -96,6 +96,7 @@ def registro():
 
 @app.get("/oauth/google/start", dependencies=[Depends(auth)])
 def oauth_start():
+    if os.getenv('GOOGLE_REFRESH_TOKEN') and os.getenv('ENABLE_OAUTH_SETUP')!='true': raise HTTPException(404)
     if not os.getenv("GOOGLE_CLIENT_ID") or not os.getenv("GOOGLE_CLIENT_SECRET"):
         raise HTTPException(503,"Credenciales OAuth pendientes")
     state = secrets.token_urlsafe(32)
@@ -113,6 +114,7 @@ def oauth_start():
 
 @app.get("/oauth/google/callback", dependencies=[Depends(auth)])
 def oauth_callback(request: Request, code: str = "", state: str = ""):
+    if os.getenv("GOOGLE_REFRESH_TOKEN") and os.getenv("ENABLE_OAUTH_SETUP")!="true": raise HTTPException(404)
     cookie = request.cookies.get("oauth_setup","").split(".")
     if len(cookie)!=2 or not code or not state or not secrets.compare_digest(cookie[0],state):
         raise HTTPException(400,"Autorización inválida o vencida. Reinicia el proceso.")
@@ -239,11 +241,11 @@ def evidencia(raw, firma=False):
     except Exception:
         raise HTTPException(422,"Firma vacía o inválida" if firma else "Fotografía inválida")
 
-def pdf_preliminar(c, firma):
+def pdf_preliminar(c, firma, definitivo=False):
     out=BytesIO()
     styles=getSampleStyleSheet()
     doc=SimpleDocTemplate(out,pagesize=(595,842),leftMargin=40,rightMargin=40,topMargin=35,bottomMargin=35)
-    story=[Paragraph("BELOW TRADE | CARGO DE "+escape(c.contexto),styles["Title"]),Paragraph("VISTA PREVIA - NO REGISTRADO",styles["Heading2"])]
+    story=[Paragraph("BELOW TRADE | CARGO DE "+escape(c.contexto),styles["Title"]),Paragraph("CARGO DE IMPLEMENTOS" if definitivo else "VISTA PREVIA - NO REGISTRADO",styles["Heading2"])]
     for label,value in [("Fecha",datetime.now(ZoneInfo("America/Lima")).strftime("%d/%m/%Y %H:%M")),("Promotor",c.nombre),("DNI",c.dni),("Coordinador",c.coordinador),("Cadena",c.cadena),("Motivo",c.motivo),("Observaciones",c.observaciones)]:
         story.append(Paragraph("<b>"+label+":</b> "+escape(value),styles["BodyText"]))
     story.append(Spacer(1,12))
