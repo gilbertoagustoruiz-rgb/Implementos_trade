@@ -24,7 +24,7 @@ def auth(c: HTTPBasicCredentials = Depends(security)):
         raise HTTPException(401,"No autorizado",headers={"WWW-Authenticate":"Basic"})
 def google(service,version):
     if not all(os.getenv(k) for k in REQUIRED):
-        raise HTTPException(503,"Google no configurado")
+        raise HTTPException(503,{"mensaje":"Google no configurado","variables_faltantes":[k for k in REQUIRED if not os.getenv(k)]})
     cred = Credentials(None,refresh_token=os.environ["GOOGLE_REFRESH_TOKEN"],token_uri="https://oauth2.googleapis.com/token",client_id=os.environ["GOOGLE_CLIENT_ID"],client_secret=os.environ["GOOGLE_CLIENT_SECRET"])
     return build(service,version,credentials=cred,cache_discovery=False)
 class Item(BaseModel):
