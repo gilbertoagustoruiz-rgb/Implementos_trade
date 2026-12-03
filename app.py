@@ -242,25 +242,37 @@ def evidencia(raw, firma=False):
         raise HTTPException(422,"Firma vacía o inválida" if firma else "Fotografía inválida")
 
 def pdf_preliminar(c, firma, definitivo=False):
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.enums import TA_CENTER
     out=BytesIO()
-    styles=getSampleStyleSheet()
-    doc=SimpleDocTemplate(out,pagesize=(595,842),leftMargin=40,rightMargin=40,topMargin=35,bottomMargin=35)
-    story=[Paragraph("BELOW TRADE | CARGO DE "+escape(c.contexto),styles["Title"]),Paragraph("CARGO DE IMPLEMENTOS" if definitivo else "VISTA PREVIA - NO REGISTRADO",styles["Heading2"])]
-    for label,value in [("Fecha",datetime.now(ZoneInfo("America/Lima")).strftime("%d/%m/%Y %H:%M")),("Promotor",c.nombre),("DNI",c.dni),("Coordinador",c.coordinador),("Cadena",c.cadena),("Motivo",c.motivo),("Observaciones",c.observaciones)]:
-        story.append(Paragraph("<b>"+label+":</b> "+escape(value),styles["BodyText"]))
-    story.append(Spacer(1,12))
-    rows=[["Implemento","Talla","Cantidad","P. unitario","Importe"]]
-    for i in c.items:
-        n,p,*_=CATALOGO[i.indice]
-        rows.append([Paragraph(escape(n),styles["BodyText"]),i.talla or "-",str(i.cantidad),f"S/ {p:.2f}",f"S/ {p*i.cantidad:.2f}"])
-    rows.append(["TOTAL","","","",f"S/ {calcular(c):.2f}"])
-    table=Table(rows,colWidths=[205,55,60,90,100],repeatRows=1)
-    table.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#173b60")),("TEXTCOLOR",(0,0),(-1,0),colors.white),("GRID",(0,0),(-1,-1),0.4,colors.lightgrey),("VALIGN",(0,0),(-1,-1),"MIDDLE"),("BOTTOMPADDING",(0,0),(-1,-1),7)]))
-    story.extend([table,Spacer(1,18),Paragraph("Firma manuscrita",styles["Heading3"])])
-    with Image.open(BytesIO(firma)) as im:
-        w,h=im.size
-    scale=min(300/w,100/h)
-    story.append(PDFImage(BytesIO(firma),width=w*scale,height=h*scale))
+    doc=SimpleDocTemplate(out,pagesize=(595,842),leftMargin=24,rightMargin=24,topMargin=22,bottomMargin=22)
+    body=ParagraphStyle("cargo",fontName="Times-Roman",fontSize=10,leading=12)
+    heading=ParagraphStyle("heading",parent=body,fontName="Times-Bold",alignment=TA_CENTER,fontSize=11)
+    small=ParagraphStyle("small",parent=body,fontSize=9,leading=10)
+    now=datetime.now(ZoneInfo("America/Lima"))
+    mes=("ENERO FEBRERO MARZO ABRIL MAYO JUNIO JULIO AGOSTO SEPTIEMBRE OCTUBRE NOVIEMBRE DICIEMBRE".split())[now.month-1]
+    story=[Paragraph("<b>below trade</b>",heading),Spacer(1,8),Paragraph("<u>CARGO DE "+escape(c.contexto)+" DE IMPLEMENTOS PROMOTORIA PARAISO "+mes+" "+str(now.year)+"</u>",heading)]
+    if not definitivo: story.append(Paragraph("VISTA PREVIA - NO REGISTRADO",heading))
+    legal=Paragraph("De acuerdo a lo estipulado en la Ley de Seguridad y Salud 29783 ocupacional Titulo V Cap. 1 Art. 60. Los Empleadores proporcionarán a sus empleados Equipos de Protección adecuados, según el tipo de trabajo y riesgo especifico presentes en el desempeño de sus funciones.",small)
+    box=Table([[legal]],colWidths=[535]);box.setStyle(TableStyle([("BOX",(0,0),(-1,-1),0.6,colors.black)]))
+    story.extend([Spacer(1,6),box,Spacer(1,8),Paragraph("Yo <b>"+escape(c.nombre)+"</b>, identificado con DNI N° <b>"+escape(c.dni)+"</b>. Confirmo "+("la entrega" if c.contexto=="ENTREGA" else "la devolución")+" de los implementos asignados para la realización de mis funciones como promotor de ventas en la cadena <b>"+escape(c.cadena)+"</b>.",body),Spacer(1,8)])
+    names=["Pantalón Drill","Polo Rojo Pique manga corta 100% algodón reactivo con logo bordado","Casaca - Tela Piel de Tiburón Sofshell con logo bordado","Zapato Punta de Acero (Botas de Seguridad)","Pantalón de vestir","Blusa o camisa con logo","Saco de Vestir","Corbata (caballero)","Folder rojo Paraiso","Fotocheck con Lanyard Below","Casco blanco con barbiquejo","Guantes de seguridad","Arnés"]
+    items={i.indice:i for i in c.items}
+    rows=[["Precio Unt","Detalle de Prenda","Talla","Cantidad"]]
+    for n,name in enumerate(names):
+        i=items.get(n)
+        rows.append([f"{CATALOGO[n][1]:.2f}",Paragraph(escape(name),small),i.talla if i and n<7 else ("-" if n>=7 else ""),str(i.cantidad) if i else ""])
+    t=Table(rows,colWidths=[55,305,75,100],repeatRows=1)
+    t.setStyle(TableStyle([("FONTNAME",(0,0),(-1,-1),"Times-Roman"),("FONTNAME",(0,0),(-1,0),"Times-Bold"),("FONTSIZE",(0,0),(-1,-1),9),("GRID",(0,0),(-1,-1),0.4,colors.grey),("ALIGN",(0,0),(0,-1),"CENTER"),("ALIGN",(2,0),(-1,-1),"CENTER"),("VALIGN",(0,0),(-1,-1),"MIDDLE"),("BACKGROUND",(2,8),(2,-1),colors.HexColor("#dddddd")),("TOPPADDING",(0,0),(-1,-1),4),("BOTTOMPADDING",(0,0),(-1,-1),4)]))
+    story.extend([t,Spacer(1,10),Paragraph("<b>FECHA DE "+escape(c.contexto)+":</b> "+now.strftime("%d/%m/%Y"),body),Spacer(1,8),Paragraph("Los implementos detallados en el presente documento han sido entregados en calidad de préstamo, siendo de mi exclusiva responsabilidad su correcto uso, cuidado y conservación. Asimismo, me comprometo a utilizarlos correctamente y no destinarlos a fines distintos a los establecidos por la empresa.<br/>En caso de pérdida, robo, daño, deterioro por mal uso o no devolución al término de la relación laboral, autorizo el descuento correspondiente según los precios establecidos por la empresa.",small),Spacer(1,8)])
+    with Image.open(BytesIO(firma)) as im: w,h=im.size
+    scale=min(220/w,48/h)
+    signature=Table([[Paragraph("<b>FIRMA:</b>",body),PDFImage(BytesIO(firma),width=w*scale,height=h*scale)]],colWidths=[55,480])
+    signature.setStyle(TableStyle([("VALIGN",(0,0),(-1,-1),"MIDDLE"),("ALIGN",(1,0),(1,0),"LEFT")]))
+    story.extend([signature,Paragraph("<b>NOMBRE:</b> "+escape(c.nombre),body),Paragraph("<b>DNI:</b> "+escape(c.dni),body),Spacer(1,8)])
+    obs=Table([[Paragraph("OBSERVACIONES",body)],[Paragraph(escape(c.motivo)+"<br/>"+escape(c.observaciones).replace("\\n","<br/>"),body)]],colWidths=[535])
+    obs.setStyle(TableStyle([("GRID",(0,0),(-1,-1),0.5,colors.black)]))
+    story.extend([obs,Spacer(1,6),Paragraph("Doña Rosaura 164, Surco · www.belowgroup.com.pe",heading)])
     doc.build(story)
     return out.getvalue()
 
