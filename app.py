@@ -127,3 +127,35 @@ def oauth_callback(request: Request, code: str = "", state: str = ""):
     response = PlainTextResponse("Copia únicamente el valor de la siguiente línea en GOOGLE_REFRESH_TOKEN dentro de Render. No lo compartas.\n\n"+token,headers={"Cache-Control":"no-store, private","Pragma":"no-cache","Referrer-Policy":"no-referrer","X-Content-Type-Options":"nosniff"})
     response.delete_cookie("oauth_setup",path="/oauth/google/callback",secure=True,httponly=True,samesite="lax")
     return response
+
+
+import unicodedata
+
+def normalizar(value):
+    return "".join(c for c in unicodedata.normalize("NFD",str(value).strip().upper()) if unicodedata.category(c)!="Mn")
+
+def parse_promotores(rows):
+    if not rows:
+        raise ValueError("Hoja vacía")
+    headers=[normalizar(x) for x in rows[0]]
+    aliases={"coordinador":("COORDINADOR",),"nombre":("PROMOTOR","NOMBRE"),"cadena":("CADENAS","CADENA"),"dni":("DNI","DOCUMENTO")}
+    indices={k:next((headers.index(a) for a in names if a in headers),None) for k,names in aliases.items()}
+    if any(i is None for i in indices.values()):
+        raise ValueError("Columnas requeridas ausentes")
+    result=[]
+    for row in rows[1:]:
+        p={k:str(row[i]).strip() if i<len(row) else "" for k,i in indices.items()}
+        if p["nombre"]:
+            result.append(p)
+    return {"promotores":result,"cadenas":sorted({p["cadena"] for p in result if p["cadena"]}),"coordinadores":sorted({p["coordinador"] for p in result if p["coordinador"]})}
+
+@app.get("/api/listas",dependencies=[Depends(auth)])
+def listas():
+    try:
+        rows=google("sheets","v4").spreadsheets().values().get(spreadsheetId=os.environ["GOOGLE_SPREADSHEET_ID"],range="'INFORMACION'",valueRenderOption="FORMATTED_VALUE").execute().get("values",[])
+        from fastapi.responses import JSONResponse
+        return JSONResponse(parse_promotores(rows),headers={"Cache-Control":"no-store, private"})
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(502,"No se pudo leer INFORMACION")
