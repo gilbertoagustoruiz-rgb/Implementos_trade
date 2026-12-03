@@ -70,3 +70,18 @@ def test_evidence_and_pdf():
 
 def test_pdf_requires_auth(client):
     assert client.post("/api/pdf-prueba").status_code==401
+
+
+def test_sheet_mapping():
+    from app import CargoCompleto,fila_cargo
+    c=CargoCompleto(dni="01234567",contexto="ENTREGA",coordinador="C",nombre="P",cadena="TOTTUS",motivo="Otro",items=[{"indice":0,"cantidad":2,"talla":"34"},{"indice":11,"cantidad":3}])
+    row=fila_cargo(c,"fecha","pdf","foto")
+    assert len(row)==30
+    assert row[6:8]==[2,"34"]
+    assert row[24]==3
+    assert row[26:]==["Otro","pdf",102,"foto"]
+
+def test_write_gate(client,monkeypatch):
+    monkeypatch.delenv("ENABLE_CARGO_WRITES",raising=False)
+    r=client.post("/api/cargos",auth=("admin","test-only"),data={"cargo":"{}","cargo_id":"test"},files={"foto":("foto.png",b"x"),"firma":("firma.png",b"x")})
+    assert r.status_code==503
