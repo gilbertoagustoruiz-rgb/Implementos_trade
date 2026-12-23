@@ -3,37 +3,30 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Consultar cargos · Implementos Trade</title>
-<style>
-body{font:16px system-ui;background:#eef2f6;color:#172b40;margin:0}
-main{max-width:760px;margin:auto;padding:20px}
-section{background:white;border-radius:12px;padding:18px;margin:14px 0}
-form{display:flex;gap:10px;align-items:end}
-label{flex:1}
-input,button{font:inherit;padding:9px;box-sizing:border-box}
-input{width:100%;margin-top:5px}
-button{background:#173b60;color:white;border:0;border-radius:6px}
-h2{font-size:18px;margin:0 0 6px}
-p{margin:6px 0}
-ul{margin:8px 0;padding-left:20px}
-small{color:#526579}
-section a{margin-right:16px}
-</style>
+<link rel="stylesheet" href="/estilo.css">
 <main>
-<h1>Implementos Trade</h1>
-<nav><a href="/registro">Registrar cargo</a> · <b>Consultar por DNI</b></nav>
-<section><form id="form">
-<label>DNI del promotor<input id="dni" required pattern="[0-9]{8}" maxlength="8" inputmode="numeric" autocomplete="off" title="8 dígitos"></label>
-<button id="buscar">Buscar</button>
-</form></section>
+<header>
+<span class="insignia">REGISTRO DIGITAL</span>
+<h1>CONSULTA DE CARGOS</h1>
+<p>IMPLEMENTOS – PROMOTORÍA PARAÍSO</p>
+</header>
+<nav><a href="/registro">Registrar cargo</a><a href="/consulta" aria-current="page">Consultar por DNI</a></nav>
+<div class="contenido">
+<form id="form" class="buscar">
+<label>DNI del promotor<input id="dni" required pattern="[0-9]{8}" maxlength="8" inputmode="numeric" autocomplete="off" placeholder="8 dígitos" title="8 dígitos"></label>
+<button id="buscar" class="principal">Buscar</button>
+</form>
 <p id="status" role="status"></p>
 <div id="cargos"></div>
+</div>
 </main>
 <script>
 const $=id=>document.getElementById(id);
 function el(tag,texto){const e=document.createElement(tag);e.textContent=texto;return e}
 function tarjeta(c){
-  const s=document.createElement('section');
-  s.append(el('h2',c.tipo+' · '+c.fecha),el('p',c.nombre),el('small',c.cadena+' · Coordinador: '+c.coordinador));
+  const s=document.createElement('article');s.className='cargo';
+  const titulo=el('h3','');titulo.append(el('b',c.tipo),' · '+c.fecha);
+  s.append(titulo,el('p',c.nombre),el('p',c.cadena+' · Coordinador: '+c.coordinador));
   const ul=document.createElement('ul');
   for(const i of c.items)ul.append(el('li',i.cantidad+' × '+i.nombre+(i.talla?' (talla '+i.talla+')':'')));
   const total=typeof c.total==='number'?'S/ '+c.total.toFixed(2):c.total;
