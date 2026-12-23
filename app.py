@@ -4,7 +4,7 @@ import re
 import secrets
 from fastapi import FastAPI, HTTPException, Depends
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from fastapi.responses import HTMLResponse
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, StrictInt
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -60,11 +60,10 @@ def calcular(c):
     return total
 @app.get("/health")
 def health():
-    return {"status":"ok","mode":"staging","google_configured":all(os.getenv(k) for k in REQUIRED),"writes_enabled":escritura_habilitada()}
-@app.get("/",response_class=HTMLResponse)
+    return {"status":"ok","mode":"produccion" if escritura_habilitada() else "pruebas","google_configured":all(os.getenv(k) for k in REQUIRED),"writes_enabled":escritura_habilitada()}
+@app.api_route("/",methods=["GET","HEAD"])
 def home():
-    estado="Registro definitivo habilitado." if escritura_habilitada() else "Entorno de pruebas. Escritura de producción deshabilitada."
-    return "<!doctype html><html lang='es'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Implementos Trade</title><h1>Implementos Trade</h1><p>"+estado+"</p></html>"
+    return RedirectResponse("/registro",status_code=307)
 @app.get("/api/catalogo",dependencies=[Depends(auth)])
 def catalogo():
     return [{"indice":i,"nombre":n,"precio":p,"max_entrega":e,"max_devolucion":d,"talla":i<7} for i,(n,p,e,d) in enumerate(CATALOGO)]
@@ -74,19 +73,33 @@ def preview(c:Cargo):
 @app.get("/api/google/check",dependencies=[Depends(auth)])
 def check():
     try:
-        s=google("sheets","v4").spreadsheets().get(spreadsheetId=os.environ["GOOGLE_SPREADSHEET_ID"],fields="sheets(properties(title))").execute()
-        d=google("drive","v3")
-        folders=[d.files().get(fileId=os.environ[k],fields="mimeType,trashed,capabilities(canAddChildren)").execute() for k in REQUIRED[-2:]]
-        return {"registro":any(x["properties"]["title"]=="REGISTRO DE CARGOS DIGITALES" for x in s["sheets"]),"folders_ok":all(x["mimeType"]=="application/vnd.google-apps.folder" and not x.get("trashed") and x.get("capabilities",{}).get("canAddChildren") for x in folders)}
+        return verificar_google()
     except HTTPException:
         raise
     except Exception:
         raise HTTPException(502,"No se pudo verificar Google")
 
+def verificar_google():
+    """Comprobación de solo lectura; no devuelve datos personales."""
+    sid=os.environ.get("GOOGLE_SPREADSHEET_ID","")
+    sheets=google("sheets","v4").spreadsheets()
+    hoja=sheets.get(spreadsheetId=sid,fields="properties(title),sheets(properties(title))").execute()
+    tabs={x["properties"]["title"] for x in hoja["sheets"]}
+    datos=parse_promotores(sheets.values().get(spreadsheetId=sid,range="'INFORMACION'",valueRenderOption="FORMATTED_VALUE").execute().get("values",[]))
+    headers=sheets.values().get(spreadsheetId=sid,range=REGISTRO+"!A1:AD1").execute().get("values",[])
+    drive=google("drive","v3")
+    folders=[drive.files().get(fileId=os.environ[k],fields="name,mimeType,trashed,capabilities(canAddChildren)").execute() for k in REQUIRED[-2:]]
+    return {"hoja":hoja["properties"]["title"],"hoja_id_final":sid[-6:],
+        "registro":REGISTRO.strip("'") in tabs,"columnas_ok":encabezado_valido(headers),
+        "promotores":len(datos["promotores"]),"dni_invalidos":sum(not re.fullmatch(r"[0-9]{8}",p["dni"]) for p in datos["promotores"]),
+        "cadenas_sin_implementos":[x for x in datos["cadenas"] if normalizar(x) not in CANALES],
+        "carpetas":[x["name"] for x in folders],
+        "folders_ok":all(x["mimeType"]=="application/vnd.google-apps.folder" and not x.get("trashed") and bool(x.get("capabilities",{}).get("canAddChildren")) for x in folders)}
+
 
 # OAuth setup: administrator only, no token persistence in application logs.
 from fastapi import Request
-from fastapi.responses import RedirectResponse, PlainTextResponse, FileResponse
+from fastapi.responses import PlainTextResponse, FileResponse
 from urllib.parse import urlencode
 import httpx
 import hashlib
@@ -99,6 +112,10 @@ SCOPES = "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/
 @app.get("/registro", dependencies=[Depends(auth)])
 def registro():
     return FileResponse("static/registro.html", headers={"Cache-Control":"no-store"})
+
+@app.get("/consulta", dependencies=[Depends(auth)])
+def consulta():
+    return FileResponse("static/consulta.html", headers={"Cache-Control":"no-store"})
 
 @app.get("/oauth/google/start", dependencies=[Depends(auth)])
 def oauth_start():
@@ -144,6 +161,11 @@ import unicodedata
 def normalizar(value):
     return "".join(c for c in unicodedata.normalize("NFD",str(value).strip().upper()) if unicodedata.category(c)!="Mn")
 
+def normalizar_dni(value):
+    """Las celdas numéricas pierden los ceros iniciales; el DNI peruano siempre tiene 8 dígitos."""
+    value=str(value).strip()
+    return value.lstrip("0").zfill(8) if re.fullmatch(r"[0-9]+",value) and value.strip("0") else value
+
 def parse_promotores(rows):
     if not rows:
         raise ValueError("Hoja vacía")
@@ -155,6 +177,7 @@ def parse_promotores(rows):
     result=[]
     for row in rows[1:]:
         p={k:str(row[i]).strip() if i<len(row) else "" for k,i in indices.items()}
+        p["dni"]=normalizar_dni(p["dni"])
         if p["nombre"]:
             result.append(p)
     return {"promotores":result, "cadenas":sorted({str(row[indices["cadena"]]).strip() for row in rows[1:] if len(row)>indices["cadena"] and str(row[indices["cadena"]]).strip()}),"coordinadores":sorted({p["coordinador"] for p in result if p["coordinador"]})}
@@ -315,14 +338,35 @@ from uuid import UUID
 from threading import Lock
 registro_lock=Lock()
 REGISTRO="'REGISTRO DE CARGOS DIGITALES'"
+def fecha_hoja(fecha):
+    """Número de serie de Google Sheets, en hora local."""
+    return (fecha.replace(tzinfo=None)-datetime(1899,12,30)).total_seconds()/86400
+
+def encabezado_valido(headers):
+    return bool(headers) and len(headers[0])==30 and [normalizar(x) for x in headers[0][26:]]==["MOTIVO","ENLACE PDF","TOTAL MONTO","FOTO DEL PROMOTOR"]
+
 def fila_cargo(c, fecha, pdf_url, foto_url):
-    row=[fecha,c.contexto,c.nombre,c.coordinador,c.dni,c.cadena]
+    # Mismos tipos que las filas existentes (fecha, DNI y tallas numéricos, vacío si no
+    # se entregó), porque las pestañas de resumen y pendientes se calculan a partir de ellas.
+    row=[fecha,c.contexto,c.nombre,c.coordinador,int(c.dni),c.cadena]
     items={i.indice:i for i in c.items}
     for n in range(13):
         i=items.get(n)
-        row.append(i.cantidad if i else 0)
-        if n<7: row.append(i.talla if i else "")
+        row.append(i.cantidad if i else "")
+        if n<7: row.append((int(i.talla) if i.talla.isdigit() else i.talla) if i else "")
     return row+[c.motivo,pdf_url,calcular(c),foto_url]
+
+def formato_fila(hoja, sid, fila):
+    """Formato de fecha y moneda de la fila nueva. La fila ya está guardada: un fallo aquí no invalida el registro."""
+    try:
+        gid=next(x["properties"]["sheetId"] for x in hoja.get(spreadsheetId=sid,fields="sheets(properties(sheetId,title))").execute()["sheets"] if x["properties"]["title"]==REGISTRO.strip("'"))
+        formatos=[(0,"DATE_TIME","dd/MM/yyyy HH:mm"),(28,"NUMBER",'"S/ "#,##0.00')]
+        hoja.batchUpdate(spreadsheetId=sid,body={"requests":[{"repeatCell":{
+            "range":{"sheetId":gid,"startRowIndex":fila-1,"endRowIndex":fila,"startColumnIndex":col,"endColumnIndex":col+1},
+            "cell":{"userEnteredFormat":{"numberFormat":{"type":tipo,"pattern":patron}}},
+            "fields":"userEnteredFormat.numberFormat"}} for col,tipo,patron in formatos]}).execute()
+    except Exception as e:
+        logging.warning("Fila %s guardada sin formato: %s",fila,type(e).__name__)
 
 def subir_evidencia(drive, folder, nombre, raw, mime, cargo_id, tipo, **propiedades):
     return drive.files().create(body={"name":nombre,"parents":[folder],"appProperties":{"cargo_id":cargo_id,"tipo":tipo,**propiedades}},media_body=MediaIoBaseUpload(BytesIO(raw),mimetype=mime,resumable=False),fields="id,webViewLink").execute()
@@ -361,9 +405,14 @@ def consultar_cargos(dni: str, limit: int=50):
         rows=google("sheets","v4").spreadsheets().values().get(spreadsheetId=os.environ["GOOGLE_SPREADSHEET_ID"],range=REGISTRO+"!A2:AD",valueRenderOption="FORMATTED_VALUE").execute().get("values",[])
         result=[]
         for idx,row in reversed(list(enumerate(rows,2))):
-            if len(row)<5 or str(row[4]).strip().zfill(8)!=dni: continue
+            if len(row)<5 or normalizar_dni(row[4])!=dni: continue
             row=row+[""]*max(0,30-len(row))
-            result.append({"fila":idx,"fecha":row[0],"tipo":row[1],"nombre":row[2],"coordinador":row[3],"dni":row[4],"cadena":row[5],"motivo":row[26],"pdf":row[27],"total":row[28],"foto":row[29]})
+            items=[]
+            for n,(nombre,*_) in enumerate(CATALOGO):
+                col=6+2*n if n<7 else 13+n
+                if str(row[col]).strip() not in ("","0"):
+                    items.append({"nombre":nombre,"cantidad":row[col],"talla":row[col+1] if n<7 else ""})
+            result.append({"fila":idx,"fecha":row[0],"tipo":row[1],"nombre":row[2],"coordinador":row[3],"dni":dni,"items":items,"cadena":row[5],"motivo":row[26],"pdf":row[27],"total":row[28],"foto":row[29]})
             if len(result)>=limit: break
         from fastapi.responses import JSONResponse
         return JSONResponse({"cargos":result},headers={"Cache-Control":"no-store, private"})
@@ -389,12 +438,13 @@ def registrar_cargo(cargo: str=Form(...), cargo_id: str=Form(...), foto: UploadF
     sig=evidencia(rawfirma,True)
     with registro_lock:
         try:
-            sheets=google("sheets","v4").spreadsheets().values()
+            hoja=google("sheets","v4").spreadsheets()
+            sheets=hoja.values()
             sid=os.environ["GOOGLE_SPREADSHEET_ID"]
             rows=sheets.get(spreadsheetId=sid,range="'INFORMACION'").execute().get("values",[])
             validar_completo(c,parse_promotores(rows))
             headers=sheets.get(spreadsheetId=sid,range=REGISTRO+"!A1:AD1").execute().get("values",[])
-            if not headers or len(headers[0])!=30 or [normalizar(x) for x in headers[0][26:]]!=["MOTIVO","ENLACE PDF","TOTAL MONTO","FOTO DEL PROMOTOR"]:
+            if not encabezado_valido(headers):
                 raise HTTPException(409,"Estructura del registro incompatible")
             drive=google("drive","v3")
             huella=huella_cargo(c,rawfoto,rawfirma)
@@ -418,13 +468,14 @@ def registrar_cargo(cargo: str=Form(...), cargo_id: str=Form(...), foto: UploadF
             if "pdf" in reutilizables:
                 # La fila debe llevar la misma fecha que el PDF ya generado.
                 ahora=datetime.fromisoformat(reutilizables["pdf"]["appProperties"]["fecha"])
-            fecha=ahora.strftime("%d/%m/%Y %H:%M:%S")
             photo=reutilizables.get("foto") or subir_evidencia(drive,os.environ["GOOGLE_PHOTOS_FOLDER_ID"],uid+"."+ext,rawfoto,mime,uid,"foto",huella=huella)
             if "firma" not in reutilizables:
                 subir_evidencia(drive,carpeta_firmas(drive),uid+".png",rawfirma,"image/png",uid,"firma",huella=huella)
             document=reutilizables.get("pdf") or subir_evidencia(drive,os.environ["GOOGLE_PDF_FOLDER_ID"],"CARGO_"+uid+".pdf",pdf_preliminar(c,sig,definitivo=True,fecha=ahora),"application/pdf",uid,"pdf",huella=huella,fecha=ahora.isoformat())
-            row=fila_cargo(c,fecha,enlace(document),enlace(photo))
+            row=fila_cargo(c,fecha_hoja(ahora),enlace(document),enlace(photo))
             result=sheets.append(spreadsheetId=sid,range=REGISTRO+"!A:AD",valueInputOption="RAW",insertDataOption="INSERT_ROWS",body={"values":[row]}).execute()
+            fila=re.search(r"![A-Z]+([0-9]+)",result.get("updates",{}).get("updatedRange",""))
+            if fila: formato_fila(hoja,sid,int(fila[1]))
             return {"persistido":True,"cargo_id":uid,"pdf":enlace(document),"total":calcular(c),"rango":result.get("updates",{}).get("updatedRange")}
         except HTTPException: raise
         except Exception as e:
@@ -459,13 +510,30 @@ def storage_smoke_test():
             links.append("https://drive.google.com/open?id="+file["id"])
         title="PRUEBA_TECNICA_"+uid[:8]
         tab=sheets.batchUpdate(spreadsheetId=sid,body={"requests":[{"addSheet":{"properties":{"title":title,"gridProperties":{"rowCount":5,"columnCount":30}}}}]}).execute()["replies"][0]["addSheet"]["properties"]["sheetId"]
-        row=fila_cargo(c,"PRUEBA",links[2],links[0])
+        row=fila_cargo(c,fecha_hoja(datetime.now(ZoneInfo("America/Lima")).replace(microsecond=0)),links[2],links[0])
         sheets.values().append(spreadsheetId=sid,range=title+"!A1:AD",valueInputOption="RAW",body={"values":[row]}).execute()
         actual=sheets.values().get(spreadsheetId=sid,range=title+"!A1:AD1",valueRenderOption="UNFORMATTED_VALUE").execute()["values"][0]
-        if actual!=row: raise RuntimeError("Registro no coincide")
+        # La fecha es decimal y puede variar en el último dígito.
+        if actual[1:]!=row[1:] or abs(actual[0]-row[0])>1e-6: raise RuntimeError("Registro no coincide")
         logging.warning("STORAGE_SMOKE_OK: PDF, foto, firma y 30 columnas verificados")
     finally:
         try:
             if tab is not None: sheets.batchUpdate(spreadsheetId=sid,body={"requests":[{"deleteSheet":{"sheetId":tab}}]}).execute()
         finally:
             for fid in ids: drive.files().update(fileId=fid,body={"trashed":True}).execute()
+
+
+@app.on_event("startup")
+def diagnostico_google():
+    """Deja en los registros de Render si la conexión con Google está completa, sin escribir nada."""
+    if not all(os.getenv(k) for k in REQUIRED): return
+    from threading import Thread
+    from google.auth.exceptions import RefreshError
+    def revisar():
+        try:
+            logging.warning("GOOGLE_CHECK %s",verificar_google())
+        except RefreshError as e:
+            logging.error("GOOGLE_CHECK_ERROR autorización de Google vencida o revocada: %s",e.args[0] if e.args else "")
+        except Exception as e:
+            logging.error("GOOGLE_CHECK_ERROR %s %s",type(e).__name__,getattr(e,"status_code","") or getattr(getattr(e,"resp",None),"status",""))
+    Thread(target=revisar,daemon=True).start()

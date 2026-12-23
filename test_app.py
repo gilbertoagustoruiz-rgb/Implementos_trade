@@ -83,7 +83,7 @@ def test_sheet_mapping():
     c=CargoCompleto(dni="01234567",contexto="ENTREGA",coordinador="C",nombre="P",cadena="TOTTUS",motivo="Otro",items=[{"indice":0,"cantidad":2,"talla":"34"},{"indice":11,"cantidad":3}])
     row=fila_cargo(c,"fecha","pdf","foto")
     assert len(row)==30
-    assert row[6:8]==[2,"34"]
+    assert row[4]==1234567 and row[6:8]==[2,34] and row[8:10]==["",""]
     assert row[24]==3
     assert row[26:]==["Otro","pdf",102,"foto"]
 
@@ -111,7 +111,14 @@ class GoogleFalso:
     def spreadsheets(self): return self
     def values(self): return self
     def files(self): return self
-    def get(self,spreadsheetId,range,**kw):
+    def batchUpdate(self,spreadsheetId,body):
+        def ejecutar():
+            if self.fallo=="formato": raise TimeoutError()
+            self.formatos=body["requests"]
+        return Llamada(ejecutar)
+    def get(self,spreadsheetId=None,range=None,fileId=None,**kw):
+        if fileId: return Llamada(lambda:{"name":"c","mimeType":"application/vnd.google-apps.folder","capabilities":{"canAddChildren":True}})
+        if range is None: return Llamada(lambda:{"properties":{"title":"H"},"sheets":[{"properties":{"sheetId":7,"title":"REGISTRO DE CARGOS DIGITALES"}}]})
         if "INFORMACION" in range: values=self.promotores
         elif range.endswith("!A1:AD1"): values=[["x"]*26+["MOTIVO","ENLACE PDF","TOTAL MONTO","FOTO DEL PROMOTOR"]]
         elif range.endswith("!AB2:AB"): values=[[f[27]] for f in self.filas]
@@ -123,7 +130,7 @@ class GoogleFalso:
             if self.fallo=="antes de la fila": raise TimeoutError()
             self.filas+=body["values"]
             if self.fallo=="después de la fila": raise TimeoutError()
-            return {"updates":{"updatedRange":"A2:AD2"}}
+            return {"updates":{"updatedRange":"'REGISTRO DE CARGOS DIGITALES'!A2:AD2"}}
         return Llamada(ejecutar)
     def list(self,q,**kw):
         if "FIRMAS DIGITALES" in q: return Llamada(lambda:{"files":[{"id":"carpeta"}]})
@@ -169,7 +176,8 @@ def test_registro_completo(client,falso):
     assert por_tipo["firma"]["datos"]==imagen()
     assert por_tipo["pdf"]["datos"].startswith(b"%PDF-")
     fila,=falso.filas
-    assert len(fila)==30 and fila[1:8]==["ENTREGA","P","C","01234567","TOTTUS",2,"34"]
+    assert len(fila)==30 and fila[1:8]==["ENTREGA","P","C",1234567,"TOTTUS",2,34]
+    assert [f["repeatCell"]["range"]["startRowIndex"] for f in falso.formatos]==[1,1]
     assert fila[26:]==["Otro",por_tipo["pdf"]["webViewLink"],84,por_tipo["foto"]["webViewLink"]]
 
 @pytest.mark.parametrize("fallo",["foto","firma","pdf","antes de la fila","después de la fila"])
@@ -190,14 +198,14 @@ def test_reintento_conserva_fecha_del_pdf(client,falso):
     pdf["appProperties"]["fecha"]="2026-01-31T23:59:00-05:00"
     falso.fallo=None
     registrar(client)
-    assert falso.filas[0][0]=="31/01/2026 23:59:00"
+    assert falso.filas[0][0]==pytest.approx(46053+(23*60+59)/1440)
 
 def test_reintento_con_datos_corregidos(client,falso):
     falso.fallo="antes de la fila"
     registrar(client)
     falso.fallo=None
     r=registrar(client,items=[{"indice":0,"cantidad":1,"talla":"36"}])
-    assert r.status_code==200 and falso.filas[0][6:8]==[1,"36"]
+    assert r.status_code==200 and falso.filas[0][6:8]==[1,36]
     # La fila enlaza el PDF nuevo, no el del intento anterior.
     assert falso.filas[0][27]==falso.archivos[-1]["webViewLink"] and len(falso.archivos)==6
 
@@ -229,7 +237,32 @@ def test_consulta_dni_sin_cero_inicial(client,falso):
     r=client.get("/api/cargos?dni=01234567",auth=("admin","test-only"))
     assert len(r.json()["cargos"])==1
 
-def test_inicio_refleja_modo(client,monkeypatch):
-    assert "deshabilitada" in client.get("/").text
-    monkeypatch.setenv("ENABLE_CARGO_WRITES","true")
-    assert "deshabilitada" not in client.get("/").text
+def test_inicio_abre_el_formulario(client):
+    r=client.get("/",follow_redirects=False)
+    assert r.status_code==307 and r.headers["location"]=="/registro"
+    assert client.get("/").status_code==401
+    assert 'id="form"' in client.get("/",auth=("admin","test-only")).text
+
+def test_pantalla_de_consulta(client):
+    assert client.get("/consulta").status_code==401
+    assert "/api/cargos" in client.get("/consulta",auth=("admin","test-only")).text
+
+def test_consulta_devuelve_lo_registrado(client,falso):
+    registrar(client,items=[{"indice":0,"cantidad":2,"talla":"34"},{"indice":11,"cantidad":3}])
+    cargo,=client.get("/api/cargos?dni=01234567",auth=("admin","test-only")).json()["cargos"]
+    assert cargo["items"]==[{"nombre":"Pantalón Drill","cantidad":2,"talla":34},{"nombre":"Guantes de seguridad","cantidad":3,"talla":""}]
+    assert cargo["dni"]=="01234567" and cargo["total"]==102 and cargo["pdf"]==falso.filas[0][27]
+
+def test_formato_fallido_no_invalida_el_registro(client,falso):
+    falso.fallo="formato"
+    assert registrar(client).status_code==200
+    assert len(falso.filas)==1
+
+@pytest.mark.parametrize("celda,dni",[("1234567","01234567"),("044711111","44711111"),("01234567","01234567"),("",""),("000","000"),("12345678X","12345678X")])
+def test_dni_de_la_hoja(celda,dni):
+    from app import normalizar_dni
+    assert normalizar_dni(celda)==dni
+
+def test_verificacion_de_google(client,falso):
+    r=client.get("/api/google/check",auth=("admin","test-only")).json()
+    assert r["registro"] and r["columnas_ok"] and r["folders_ok"] and r["promotores"]==1 and r["dni_invalidos"]==0

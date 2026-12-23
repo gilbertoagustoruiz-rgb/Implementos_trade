@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Consultar cargos · Implementos Trade</title>
+<style>
+body{font:16px system-ui;background:#eef2f6;color:#172b40;margin:0}
+main{max-width:760px;margin:auto;padding:20px}
+section{background:white;border-radius:12px;padding:18px;margin:14px 0}
+form{display:flex;gap:10px;align-items:end}
+label{flex:1}
+input,button{font:inherit;padding:9px;box-sizing:border-box}
+input{width:100%;margin-top:5px}
+button{background:#173b60;color:white;border:0;border-radius:6px}
+h2{font-size:18px;margin:0 0 6px}
+p{margin:6px 0}
+ul{margin:8px 0;padding-left:20px}
+small{color:#526579}
+section a{margin-right:16px}
+</style>
+<main>
+<h1>Implementos Trade</h1>
+<nav><a href="/registro">Registrar cargo</a> · <b>Consultar por DNI</b></nav>
+<section><form id="form">
+<label>DNI del promotor<input id="dni" required pattern="[0-9]{8}" maxlength="8" inputmode="numeric" autocomplete="off" title="8 dígitos"></label>
+<button id="buscar">Buscar</button>
+</form></section>
+<p id="status" role="status"></p>
+<div id="cargos"></div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+function el(tag,texto){const e=document.createElement(tag);e.textContent=texto;return e}
+function tarjeta(c){
+  const s=document.createElement('section');
+  s.append(el('h2',c.tipo+' · '+c.fecha),el('p',c.nombre),el('small',c.cadena+' · Coordinador: '+c.coordinador));
+  const ul=document.createElement('ul');
+  for(const i of c.items)ul.append(el('li',i.cantidad+' × '+i.nombre+(i.talla?' (talla '+i.talla+')':'')));
+  const total=typeof c.total==='number'?'S/ '+c.total.toFixed(2):c.total;
+  s.append(ul,el('p','Motivo: '+(c.motivo||'—')),el('p','Total: '+(total||'—')));
+  for(const [texto,url] of [['Abrir PDF',c.pdf],['Ver foto',c.foto]]){
+    if(!/^https:\/\//.test(url))continue;
+    const a=el('a',texto);a.href=url;a.target='_blank';a.rel='noopener';s.append(a);
+  }
+  return s;
+}
+$('form').onsubmit=async e=>{
+  e.preventDefault();
+  $('buscar').disabled=true;$('cargos').replaceChildren();$('status').textContent='Buscando…';
+  try{
+    const r=await fetch('/api/cargos?dni='+encodeURIComponent($('dni').value),{cache:'no-store'});
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:'No se pudo consultar el registro');
+    $('status').textContent=d.cargos.length?(d.cargos.length===1?'1 cargo encontrado':d.cargos.length+' cargos encontrados'):'No hay cargos registrados con ese DNI.';
+    $('cargos').replaceChildren(...d.cargos.map(tarjeta));
+  }catch(err){$('status').textContent=err instanceof TypeError?'Sin conexión con el servidor. Vuelve a intentarlo.':err.message}
+  finally{$('buscar').disabled=false}
+};
+</script>
+</html>
