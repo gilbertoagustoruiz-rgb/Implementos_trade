@@ -20,6 +20,7 @@
 <div id="cargos"></div>
 </div>
 </main>
+<script src="/implementos.js"></script>
 <script>
 const $=id=>document.getElementById(id);
 function el(tag,texto){const e=document.createElement(tag);e.textContent=texto;return e}
@@ -35,19 +36,64 @@ function tarjeta(c){
     if(!/^https:\/\//.test(url))continue;
     const a=el('a',texto);a.href=url;a.target='_blank';a.rel='noopener';s.append(a);
   }
+  if(c.rectificable){
+    const b=el('button','Corregir');b.type='button';b.className='enlace';
+    b.onclick=()=>{b.hidden=true;s.append(editor(c,()=>{b.hidden=false}))};
+    s.append(b);
+  }
   return s;
 }
-$('form').onsubmit=async e=>{
-  e.preventDefault();
+let catalogo;
+function editor(c,cerrar){
+  const f=document.createElement('form');f.className='editor';
+  const nota=el('p','Cambia las tallas o cantidades. El PDF se actualiza con una nota de rectificación, y la versión anterior queda guardada.');nota.className='nota';
+  const items=document.createElement('div'),total=document.createElement('div'),monto=el('strong','');total.className='total';total.append('Total valorizado',monto);
+  const quien=document.createElement('input');quien.required=true;quien.minLength=3;quien.maxLength=100;
+  const etiqueta=el('label','Nombre de quien corrige');etiqueta.append(quien);
+  const guardar=el('button','Guardar corrección');guardar.className='principal';
+  const cancelar=el('button','Cancelar');cancelar.type='button';cancelar.onclick=()=>{f.remove();cerrar()};
+  const aviso=el('p','');aviso.setAttribute('role','status');aviso.className='error';
+  const acciones=document.createElement('div');acciones.className='acciones';acciones.append(guardar,cancelar);
+  f.append(nota,items,total,etiqueta,acciones,aviso);
+  let sel;guardar.disabled=true;
+  (async()=>{
+    try{
+      if(!catalogo){const r=await fetch('/api/catalogo');if(!r.ok)throw Error();catalogo=await r.json()}
+      sel=crearImplementos(items,monto,catalogo);sel.fijarTipo(c.tipo);sel.mostrar(c.cadena,c.items.map(i=>({...i,cantidad:Number(i.cantidad)})));guardar.disabled=false;
+    }catch{aviso.textContent='No se pudo cargar el catálogo.'}
+  })();
+  f.onsubmit=async e=>{
+    e.preventDefault();
+    aviso.textContent=sel.problema();if(aviso.textContent)return;
+    guardar.disabled=cancelar.disabled=true;aviso.textContent='Guardando corrección…';
+    try{
+      const r=await fetch('/api/cargos/rectificar',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pdf_id:c.rectificable,responsable:quien.value,items:sel.items()})});
+      const d=await r.json().catch(()=>({}));
+      if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:'No se pudo guardar la corrección');
+      await buscar();$('status').textContent='Corrección guardada.'+(d.resumen?'':' Las pestañas de resumen no se pudieron actualizar; se corregirán con el próximo registro.');
+    }catch(err){aviso.textContent=err instanceof TypeError?'Sin conexión con el servidor. Vuelve a intentarlo.':err.message;guardar.disabled=cancelar.disabled=false}
+  };
+  return f;
+}
+function saldo(pendientes){
+  const s=document.createElement('article');s.className='cargo saldo';
+  s.append(el('h3','Pendiente de devolución'));
+  if(!pendientes.length){s.append(el('p','No tiene implementos pendientes.'));return s}
+  const ul=document.createElement('ul');
+  for(const p of pendientes)ul.append(el('li',p.cantidad+' × '+p.nombre));
+  s.append(ul);return s;
+}
+$('form').onsubmit=e=>{e.preventDefault();buscar()};
+async function buscar(){
   $('buscar').disabled=true;$('cargos').replaceChildren();$('status').textContent='Buscando…';
   try{
     const r=await fetch('/api/cargos?dni='+encodeURIComponent($('dni').value),{cache:'no-store'});
     const d=await r.json().catch(()=>({}));
     if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:'No se pudo consultar el registro');
     $('status').textContent=d.cargos.length?(d.cargos.length===1?'1 cargo encontrado':d.cargos.length+' cargos encontrados'):'No hay cargos registrados con ese DNI.';
-    $('cargos').replaceChildren(...d.cargos.map(tarjeta));
+    $('cargos').replaceChildren(...(d.cargos.length?[saldo(d.pendientes)]:[]),...d.cargos.map(tarjeta));
   }catch(err){$('status').textContent=err instanceof TypeError?'Sin conexión con el servidor. Vuelve a intentarlo.':err.message}
   finally{$('buscar').disabled=false}
-};
+}
 </script>
 </html>

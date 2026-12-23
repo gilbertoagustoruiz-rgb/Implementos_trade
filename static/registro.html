@@ -69,73 +69,25 @@
 <p id="status" role="status"></p>
 </form>
 </main>
+<script src="/implementos.js"></script>
 <script>
 const $=id=>document.getElementById(id);
 const tipo=()=>document.querySelector('[name=tipo]:checked').value;
-const normalizar=t=>t.trim().normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase();
 function estado(texto,clase=''){$('status').className=clase;$('status').textContent=texto}
 
-const canales={'TOTTUS':'AUTO','FALABELLA':'TXD','RIPLEY':'TXD','PLAZA VEA':'AUTO','OECHSLE':'TXD','CENCOSUD':'AUTO','ESTILOS':'TXD','CONECTA':'AUTO','SODIMAC':'AUTO','HIRAOKA':'TXD'};
-const permitidos={AUTO:[0,1,2,3,8,9,10,11,12],TXD:[4,5,6,7,8,9]};
-const tallas=i=>[0,4].includes(i)?['28','30','32','34','36','38','40','42','44']:i===3?['36','37','38','39','40','41','42','43','44','45']:['S','M','L','XL','XXL','XXXL'];
-let catalogo=[],cargoId=crypto.randomUUID();
+const cargoId=crypto.randomUUID();
+let implementos=crearImplementos($('items'),$('total'),[]);
 
 $('fecha').value=new Date().toLocaleDateString('es-PE',{timeZone:'America/Lima',day:'2-digit',month:'2-digit',year:'numeric'});
 
-// Implementos
-const elegidos=()=>catalogo.filter(x=>$('q'+x.indice)&&!$('q'+x.indice).disabled&&$('q'+x.indice).valueAsNumber>0).map(x=>({indice:x.indice,cantidad:$('q'+x.indice).valueAsNumber,talla:$('t'+x.indice)?.value||''}));
-function actualizarTotal(){
-  const items=elegidos();
-  $('total').textContent='S/ '+items.reduce((s,x)=>s+x.cantidad*catalogo.find(p=>p.indice===x.indice).precio,0).toFixed(2);
-  document.querySelectorAll('.producto').forEach(d=>d.classList.toggle('elegido',items.some(x=>x.indice===Number(d.dataset.indice))));
-}
-function actualizarLimites(){
-  $('titulo').textContent=tipo();
-  for(const x of catalogo){
-    const q=$('q'+x.indice);if(!q)continue;
-    const max=tipo()==='ENTREGA'?x.max_entrega:x.max_devolucion;
-    q.max=max;$('l'+x.indice).textContent='Cantidad (máx. '+max+')';
-    if(q.valueAsNumber>max)q.value=max;
-  }
-  actualizarTotal();
-}
-function tarjeta(x){
-  const d=document.createElement('div');d.className='producto';d.dataset.indice=x.indice;
-  const nombre=document.createElement('div'),titulo=document.createElement('strong'),precio=document.createElement('small');
-  titulo.textContent=x.nombre;precio.textContent='S/ '+x.precio.toFixed(2);nombre.append(titulo,precio);
-  const q=document.createElement('input');q.type='number';q.inputMode='numeric';q.min=0;q.step=1;q.value=0;q.id='q'+x.indice;q.disabled=x.talla;
-  q.oninput=()=>{if(q.valueAsNumber>Number(q.max))q.value=q.max;if(q.valueAsNumber<0)q.value=0;actualizarTotal()};
-  const etiquetaTalla=document.createElement('label'),etiquetaCantidad=document.createElement('label'),texto=document.createElement('span');
-  texto.id='l'+x.indice;etiquetaCantidad.append(texto,q);
-  if(x.talla){
-    const t=document.createElement('select');t.id='t'+x.indice;t.add(new Option('Ninguno',''));
-    for(const s of tallas(x.indice))t.add(new Option(s,s));
-    t.onchange=()=>{q.disabled=!t.value;if(!t.value)q.value=0;else if(!(q.valueAsNumber>0))q.value=1;actualizarTotal()};
-    etiquetaTalla.append('Talla',t);
-  }else{
-    const t=document.createElement('input');t.value='No aplica';t.disabled=true;etiquetaTalla.append('Talla',t);
-  }
-  d.append(nombre,etiquetaTalla,etiquetaCantidad);
-  return d;
-}
-function mostrarImplementos(){
-  const cadena=$('cadena').value,canal=canales[normalizar(cadena)];
-  if(canal)$('items').replaceChildren(...catalogo.filter(x=>permitidos[canal].includes(x.indice)).map(tarjeta));
-  else{
-    const p=document.createElement('p');p.className='aviso';
-    p.textContent=cadena?'La cadena '+cadena+' no tiene implementos configurados.':'Selecciona una cadena para visualizar los implementos correspondientes.';
-    $('items').replaceChildren(p);
-  }
-  actualizarLimites();
-}
-document.querySelectorAll('[name=tipo]').forEach(r=>r.onchange=actualizarLimites);
-$('cadena').onchange=mostrarImplementos;
+document.querySelectorAll('[name=tipo]').forEach(r=>r.onchange=()=>{$('titulo').textContent=tipo();implementos.fijarTipo(tipo())});
+$('cadena').onchange=()=>implementos.mostrar($('cadena').value);
 
 // Listas
 function opciones(select,valores,vacio){select.replaceChildren(new Option(vacio,''),...valores.map(v=>v instanceof Option?v:new Option(v,v)))}
 async function cargarListas(){
   const [c,l]=await Promise.all(['/api/catalogo','/api/listas'].map(async u=>{const r=await fetch(u,{cache:'no-store'});if(!r.ok)throw Error();return r.json()}));
-  catalogo=c;
+  implementos=crearImplementos($('items'),$('total'),c);implementos.fijarTipo(tipo());implementos.mostrar('');
   const orden=a=>[...new Set(a)].filter(Boolean).sort((x,y)=>x.localeCompare(y,'es'));
   opciones($('coordinador'),orden(l.coordinadores),'Seleccione coordinador');
   opciones($('cadena'),orden(l.cadenas),'Seleccione cadena');
@@ -151,8 +103,8 @@ async function cargarListas(){
   };
   $('nombre').onchange=()=>{$('dni').value=$('nombre').selectedOptions[0]?.dataset.dni||''};
 }
-mostrarImplementos();
-cargarListas().then(mostrarImplementos).catch(()=>{estado('No se pudo leer la lista de promotores desde Google Sheets. Recarga la página; si continúa, avisa al administrador.','error');ocupado(true)});
+implementos.mostrar('');
+cargarListas().catch(()=>{estado('No se pudo leer la lista de promotores desde Google Sheets. Recarga la página; si continúa, avisa al administrador.','error');ocupado(true)});
 fetch('/health').then(r=>r.json()).then(d=>{$('save').hidden=!d.writes_enabled;$('pruebas').hidden=d.writes_enabled}).catch(()=>{});
 
 // Firma
@@ -189,16 +141,14 @@ $('foto').onchange=()=>{
 // Envío
 function problema(){
   if(!/^[0-9]{8}$/.test($('dni').value))return 'El DNI del promotor debe tener 8 dígitos; revisa el dato en INFORMACION';
-  const falta=catalogo.find(x=>$('t'+x.indice)?.value&&!($('q'+x.indice).valueAsNumber>0));
-  if(falta)return 'Indica la cantidad de '+falta.nombre;
-  if(!elegidos().length)return 'Selecciona al menos un implemento';
+  const p=implementos.problema();if(p)return p;
   return firmado?'':'Falta la firma del promotor';
 }
 // Se conserva la foto reducida para que un reintento envíe exactamente los mismos datos.
 let fotoOriginal,fotoLista;
 async function datos(){
   const data=new FormData();
-  data.append('cargo',JSON.stringify({dni:$('dni').value,contexto:tipo(),coordinador:$('coordinador').value,nombre:$('nombre').value,cadena:$('cadena').value,motivo:$('motivo').value,observaciones:$('observaciones').value,items:elegidos()}));
+  data.append('cargo',JSON.stringify({dni:$('dni').value,contexto:tipo(),coordinador:$('coordinador').value,nombre:$('nombre').value,cadena:$('cadena').value,motivo:$('motivo').value,observaciones:$('observaciones').value,items:implementos.items()}));
   const original=$('foto').files[0];
   if(original!==fotoOriginal){fotoLista=await reducirFoto(original);fotoOriginal=original}
   data.append('foto',fotoLista,fotoLista.name||'foto.jpg');
@@ -237,7 +187,7 @@ $('save').onclick=async()=>{
     const a=enlace('Abrir PDF',d.pdf);a.target='_blank';a.rel='noopener';
     const otro=document.createElement('button');otro.type='button';otro.textContent='Registrar otro cargo';
     otro.onclick=()=>{$('form').reset();location.reload()};
-    estado('Cargo registrado correctamente. ','bien');$('status').append(a,otro);
+    estado('Cargo registrado correctamente. '+(d.resumen?'':'Las pestañas de resumen no se pudieron actualizar; se corregirán con el próximo registro. '),'bien');$('status').append(a,otro);
   }catch(err){estado(err.message,'error');ocupado(false)}
 };
 </script>

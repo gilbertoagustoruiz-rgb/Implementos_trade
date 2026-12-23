@@ -61,3 +61,8 @@ a{color:var(--rojo)}
 .cargo ul{margin:8px 0;padding-left:20px;font-size:14px}
 .cargo a{margin-right:16px;font-weight:600;font-size:14px}
 @media(max-width:560px){body{padding:0;background:#fff}main{border-radius:0;box-shadow:none}.contenido{padding:18px 16px 28px}.campos{grid-template-columns:1fr}.producto{grid-template-columns:1fr 1fr}.producto>div{grid-column:1/-1}}
+.editor{border-top:1px solid var(--borde);margin-top:12px;padding-top:4px}
+.editor .nota{margin-bottom:12px}
+.editor>label{margin-top:14px}
+.editor .error{color:var(--rojo);font-weight:600}
+.saldo{background:var(--fondo)}
