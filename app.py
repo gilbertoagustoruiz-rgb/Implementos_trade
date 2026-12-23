@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 import secrets
@@ -36,8 +37,12 @@ class Cargo(BaseModel):
     contexto: str
     items: list[Item]
 def calcular(c):
-    if not re.fullmatch(r"[0-9]{8}",c.dni) or c.contexto not in ("ENTREGA","DEVOLUCIÓN") or not c.items:
-        raise HTTPException(422,"Cargo inválido")
+    if not re.fullmatch(r"[0-9]{8}",c.dni):
+        raise HTTPException(422,"El DNI debe tener 8 dígitos; revisa el dato en INFORMACION")
+    if c.contexto not in ("ENTREGA","DEVOLUCIÓN"):
+        raise HTTPException(422,"Tipo de cargo inválido")
+    if not c.items:
+        raise HTTPException(422,"Selecciona al menos un implemento")
     seen=set()
     total=0
     for i in c.items:
@@ -58,7 +63,8 @@ def health():
     return {"status":"ok","mode":"staging","google_configured":all(os.getenv(k) for k in REQUIRED),"writes_enabled":escritura_habilitada()}
 @app.get("/",response_class=HTMLResponse)
 def home():
-    return "<html lang='es'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Implementos Trade</title><h1>Implementos Trade</h1><p>Entorno de pruebas. Escritura de producción deshabilitada.</p></html>"
+    estado="Registro definitivo habilitado." if escritura_habilitada() else "Entorno de pruebas. Escritura de producción deshabilitada."
+    return "<!doctype html><html lang='es'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Implementos Trade</title><h1>Implementos Trade</h1><p>"+estado+"</p></html>"
 @app.get("/api/catalogo",dependencies=[Depends(auth)])
 def catalogo():
     return [{"indice":i,"nombre":n,"precio":p,"max_entrega":e,"max_devolucion":d,"talla":i<7} for i,(n,p,e,d) in enumerate(CATALOGO)]
@@ -116,7 +122,7 @@ def oauth_start():
 def oauth_callback(request: Request, code: str = "", state: str = ""):
     if os.getenv("GOOGLE_REFRESH_TOKEN") and os.getenv("ENABLE_OAUTH_SETUP")!="true": raise HTTPException(404)
     cookie = request.cookies.get("oauth_setup","").split(".")
-    if len(cookie)!=2 or not code or not state or not secrets.compare_digest(cookie[0],state):
+    if len(cookie)!=2 or not code or not state or not secrets.compare_digest(cookie[0].encode(),state.encode()):
         raise HTTPException(400,"Autorización inválida o vencida. Reinicia el proceso.")
     try:
         result = httpx.post("https://oauth2.googleapis.com/token",data={
@@ -215,13 +221,18 @@ from reportlab.lib import colors
 from xml.sax.saxutils import escape
 from pydantic import ValidationError
 
+# Los celulares guardan muchas fotos JPEG con imágenes adicionales (HDR); Pillow las identifica como MPO.
+FORMATOS_FOTO={"JPEG":("jpg","image/jpeg"),"MPO":("jpg","image/jpeg"),"PNG":("png","image/png"),"WEBP":("webp","image/webp")}
+
 def evidencia(raw, firma=False):
     if not raw or len(raw)>8*1024*1024:
         raise HTTPException(422,"Evidencia vacía o mayor a 8 MB")
     try:
         with Image.open(BytesIO(raw)) as im:
-            if im.format not in (("PNG",) if firma else ("PNG","JPEG","WEBP")) or im.width*im.height>16000000 or min(im.size)<32:
+            if im.format not in (("PNG",) if firma else FORMATOS_FOTO) or min(im.size)<32:
                 raise ValueError()
+            if im.width*im.height>16000000:
+                raise HTTPException(422,"Imagen mayor a 16 megapíxeles; reduce la resolución de la cámara")
             im.verify()
         with Image.open(BytesIO(raw)) as im:
             rgba=im.convert("RGBA")
@@ -238,10 +249,11 @@ def evidencia(raw, firma=False):
             out=BytesIO()
             rgb.save(out,format="PNG" if firma else "JPEG",quality=90)
             return out.getvalue()
+    except HTTPException: raise
     except Exception:
         raise HTTPException(422,"Firma vacía o inválida" if firma else "Fotografía inválida")
 
-def pdf_preliminar(c, firma, definitivo=False):
+def pdf_preliminar(c, firma, definitivo=False, fecha=None):
     from reportlab.lib.styles import ParagraphStyle
     from reportlab.lib.enums import TA_CENTER
     out=BytesIO()
@@ -249,7 +261,7 @@ def pdf_preliminar(c, firma, definitivo=False):
     body=ParagraphStyle("cargo",fontName="Times-Roman",fontSize=10,leading=12)
     heading=ParagraphStyle("heading",parent=body,fontName="Times-Bold",alignment=TA_CENTER,fontSize=11)
     small=ParagraphStyle("small",parent=body,fontSize=9,leading=10)
-    now=datetime.now(ZoneInfo("America/Lima"))
+    now=fecha or datetime.now(ZoneInfo("America/Lima"))
     mes=("ENERO FEBRERO MARZO ABRIL MAYO JUNIO JULIO AGOSTO SEPTIEMBRE OCTUBRE NOVIEMBRE DICIEMBRE".split())[now.month-1]
     import base64
     logo=PDFImage(BytesIO(base64.b64decode("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAsICAoIBwsKCQoNDAsNERwSEQ8PESIZGhQcKSQrKigkJyctMkA3LTA9MCcnOEw5PUNFSElIKzZPVU5GVEBHSEX/2wBDAQwNDREPESESEiFFLicuRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUX/wAARCABAAMgDASIAAhEBAxEB/8QAGwABAQADAQEBAAAAAAAAAAAAAAYEBQcBAgP/xAA+EAABAwMCBAIIAgcIAwAAAAABAgMEAAURBiESEzFRB0EUIjJhcZGhsSOBFSQzQsHC0TQ2Q1JicoKS0uLw/8QAGQEBAAMBAQAAAAAAAAAAAAAAAAEEBQID/8QAHxEBAQACAQQDAAAAAAAAAAAAAAECERIDBAUhFDFh/9oADAMBAAIRAxEAPwDrlKUoFKUoFKUoFKUoFKUoFKmPEC/StO6VemwVpRJ5iG21KSFAZO+x9wNb63LeXbYq5Kgp9TKC4QMZUQM7fGgyaUyKZFApTNM0ClM0oFKZFY8+T6Jb5MjP7FpTnyBNBkUqR8Obvc77pkT7o+H3XH1hKuBKcJGBjYDzzVdmgUpkd6UClKUClKEZBFApUjoxSlXTVIKiQLosDJ6DhFV1ApQnAzXzzE5IByR2NB9UrwHNe0CvFHFe0oOO+IzuqJKodvuKICYsubiIlknjUQcJ4v8AsM1c2qVqWDBuEjUabehuOwVsiLnyBJzny2FaTWn674kaTg9Q2pT5H55/kqh15J9E0ReHOhMctj/l6v8AGgjrHrbVmrIQj2eHFRLQol+W4khpsfupAOcnr3+FWNvnT7Fp16Zq6bHLzRUpa2k4SE/ugYxkn+Nfj4cW1Fs0TbkpThb6Oe4fMlW/2wPyqV8VZS5V5tFnz+BhUlxOfaIyB9j86nGbuojK8ZbWPO8Rr/dXSqzssW+Jn1Vvp43FDvjoP/t6W7xFv1rkJVekMToOcOOMo4HEDvjoa0xwNgMCmArKVDKTsRWn8PDj+seeQz5/Xp0LRmrJWpr1ekZZVb4jgTHW2kgqBJwSc9hWdq3WMbTLbTKWlS7jJ2YiN+0vyyewz86m/B2GGrHcXgMB2YUA+5IH9a80QyL9rXUF+ljjcjP+jRwrcNpGRt+QHzNZd9Nl+6B4k3BPpActlvSrdMdScke47H71gXrWV0g2O62fVENEW4OxFiM+yfw387bdjvn+ldRqA8X4zLujC64kF1qQgtHzBOxHy+1BuPDqN6JoO1JxgraLh9/Eon7EVqrtrufNurln0hATPlNbPSV/smj59s/HPzrM1BKc014ZqUxlDzENtlBHVJUAnP5ZqV0berppzT7EaJo24SOYOauQnI5xO4Ps9MYxQbZweJkJv0kuW2YE+sqMhIyR2Gw+9UOkNWs6pgrUGjHmR1cEiOrq2r+nX5Vpzrq/Ef3IuXzP/jWv0i3dX/EWfdXrJKtcSZG9dLqTgrHDvnA3OCaDpdKUoFDsKUIyKCA02xcpF51QIE9qIgXNeSWOYpSsDuQAPrR/Xk2JZJanIzTtyjTxb+NvPJUo9F98e7PWqRzSNockSZCWHWXpSyt5xiQ42XCeueFQ291ZKNPWpu1m2Jgs+hK9pkpyD7z3Pv60Eyu+aggOxnFtPzmluBD7a4Po/CD5oVxHOOx61iKu/wCg9Sa2uPKU96OzGUEA9TwkD4DJ3qoZ0jaGX2Xiw68pg5aEiQ46ls90pUogGv0kw7PbHpk6Ullkzglt9bqvVdwMAYO3Sg54rxCv8dozXVw3G0jjUwG+EcPYKznPvqnd1k5bbgl+54btcy3+lxSU4UlaQCpsnzJBBFZTujtLwR6Y9CabZQQrDrquUkk7eqTw9SPKtxc7Fbryyy3cYqH0MLDjaVZ9VQ+H2rvO43XGaefTmUl5XaLZ1zdYdqnt3iO2i7lpt6CygbOh3AQnHmUqO9XsASUwmBNWlcnlp5pQMJKsb4HbNYb9otd0uMea+w29Lt6yG153aVscfUHfvW02rh6Od/2/xwBO6YEHb3Ej/wB6yvF2QWtErZT7UiQ22B33Kv5arWbRb49zfuTUVtE19PC68PaUNtj8h8qXKzwLuhtFxityENL40JX0SrvQfdsjiHbIkYf4LKEfJIFc/wDFS0yObBv0VpTiYYLUhKeoQTsr4dfmK6M+8iOyt1xaUNoBUpajskDck0QW5DKVpKXG3E5BG4UCPtUy6u0WSzVcIYmx5KAtl1KhjOM7j4isaZcMsPtwQX3koKlFsZDaR1UT5V1yZ4daXmvl520tpWo5PKWpAJ+CSBWwi6assWA9bo8COiM6MOtJHtj/AFHqfzq3l3meWOtKOHYdPHPlvbS+F8UxtCwjj1nlOOn35UQPoBWggT0+HutrlFugU3arq5z2JOCUpVknB+ZB+APSuipRBsltShHLiw2AEgZwlAJwPqa9nW2HdYpj3GM1IZV+44nI+PuqmvsVzU9jbj+kKu8ENYzxc9Jz9a5XrfUx1fdLTBgNO/olUtKEvKSUiQvIBIz5AH61fteGulGX+cm0oKs5wtxak/InFbh+x2p5+E4/EYLkQ/quRjlnr6o/L6UGPqqzG/6anW1BAW63+GT04gcp+oFTWhNaQha2rNeXkQLlAAYUiQeAKCdhgnbONsVfYGCK0140jY78sLuVvaecAxzN0rx8Rg0GPe9c2GyRFOu3Bl5wD1WY6wtaz2wOnxNZunbo9erNHnyITsJbwzynTvjyPwPlWHbNCabtDweiWpkOpOUrcJcI+HETiqEDFApSlApSlApSlArT6jtb91htoiKbbktr42n1KUksqwRxJx1O/Q7EZFbilBGXLSlznOySbklSHSDlZUOIZRhBT0ABSogjfKq8Xpe8qeOLi2WE8zhSVuAuhTwc4V46DGU5Hl8cVaYFMDtQR8vTFzkCRyrgloOvLWhAcXhsKbQlKgRvlBSSB0Oa+Tpe7c+W43dSgyEvDJWo+0pBRt0GAlYOP89WWKYHagmoNinxZ0F1U4rbYjKZdC1lZUTkgpGABjI38wAMedYCdI3IwmmJF0W6pK3VrVzVp4ipvhSRjBHrYURvvmrTA7UwO1BHT9M3acWyu6ZAhhhaeIgcfAUqPQ8QUTk9DtXzLsdzeusBhh1TLEeC0lUhK1BKXEODPCBsVFIPXyNWeB2FMDtQRUfSl0Q0WpFxDjfNY9lxwEtoUsqBPdQUBt2r5i6RuTDbilzm3H3W4yXVcaxzS2MKSo9eFQxv1q3wO1MDtQR1z0pcp1pgRDcUuqjtlLvNKgFq4kqCtupASUjPkrPWspnTs7lXhEi5OLM3JZUFEcs5JScY2IyBsdwkVT4pgdqCOVpe7KXFcN2VlLeXQlRH4pUpSinY5SeLhwcbAV+UbR85l6A45MbeERxh3gccWoFaW1IcOTvuSkj/AG+VW2B2pgdqDQabtdxta5n6QlNviQtK0Jb4uFBxhWAegJwcb1v6YHalApSlApSlB//Z")),width=130,height=41.6)
@@ -273,8 +285,10 @@ def pdf_preliminar(c, firma, definitivo=False):
     signature=Table([[Paragraph("<b>FIRMA:</b>",body),PDFImage(BytesIO(firma),width=w*scale,height=h*scale)]],colWidths=[55,480])
     signature.setStyle(TableStyle([("VALIGN",(0,0),(-1,-1),"MIDDLE"),("ALIGN",(1,0),(1,0),"LEFT")]))
     story.extend([signature,Paragraph("<b>NOMBRE:</b> "+escape(c.nombre),body),Paragraph("<b>DNI:</b> "+escape(c.dni),body),Spacer(1,8)])
-    obs=Table([[Paragraph("OBSERVACIONES",body)],[Paragraph(escape(c.motivo)+"<br/>"+escape(c.observaciones).replace("\\n","<br/>"),body)]],colWidths=[535])
-    obs.setStyle(TableStyle([("GRID",(0,0),(-1,-1),0.5,colors.black)]))
+    # Una fila por línea, para que un texto largo pueda continuar en otra página.
+    lineas=[escape(c.motivo)]+[escape(x) for x in c.observaciones.splitlines() if x.strip()]
+    obs=Table([[Paragraph("OBSERVACIONES",body)]]+[[Paragraph(x,body)] for x in lineas],colWidths=[535])
+    obs.setStyle(TableStyle([("BOX",(0,0),(-1,-1),0.5,colors.black),("LINEBELOW",(0,0),(-1,0),0.5,colors.black),("TOPPADDING",(0,1),(-1,-1),1),("BOTTOMPADDING",(0,1),(-1,-2),1)]))
     story.extend([obs,Spacer(1,6),Paragraph("Doña Rosaura 164, Surco · www.belowgroup.com.pe",heading)])
     doc.build(story)
     return out.getvalue()
@@ -310,8 +324,27 @@ def fila_cargo(c, fecha, pdf_url, foto_url):
         if n<7: row.append(i.talla if i else "")
     return row+[c.motivo,pdf_url,calcular(c),foto_url]
 
-def subir_evidencia(drive, folder, nombre, raw, mime, cargo_id, tipo):
-    return drive.files().create(body={"name":nombre,"parents":[folder],"appProperties":{"cargo_id":cargo_id,"tipo":tipo}},media_body=MediaIoBaseUpload(BytesIO(raw),mimetype=mime,resumable=False),fields="id,webViewLink").execute()
+def subir_evidencia(drive, folder, nombre, raw, mime, cargo_id, tipo, **propiedades):
+    return drive.files().create(body={"name":nombre,"parents":[folder],"appProperties":{"cargo_id":cargo_id,"tipo":tipo,**propiedades}},media_body=MediaIoBaseUpload(BytesIO(raw),mimetype=mime,resumable=False),fields="id,webViewLink").execute()
+
+def archivos_cargo(drive, cargo_id):
+    """Archivos subidos por intentos anteriores del mismo cargo, incluidos los de la papelera."""
+    files=[]
+    token=None
+    while True:
+        result=drive.files().list(q=f"appProperties has {{ key='cargo_id' and value='{cargo_id}' }}",fields="files(id,webViewLink,trashed,appProperties),nextPageToken",pageToken=token).execute()
+        files+=result.get("files",[])
+        token=result.get("nextPageToken")
+        if not token: return files
+
+def huella_cargo(c, foto, firma):
+    h=hashlib.sha256()
+    for parte in (c.model_dump_json().encode(),foto,firma):
+        h.update(hashlib.sha256(parte).digest())
+    return h.hexdigest()
+
+def enlace(archivo):
+    return archivo.get("webViewLink") or "https://drive.google.com/open?id="+archivo["id"]
 
 def carpeta_firmas(drive):
     parent=os.environ["GOOGLE_PHOTOS_FOLDER_ID"]
@@ -328,7 +361,7 @@ def consultar_cargos(dni: str, limit: int=50):
         rows=google("sheets","v4").spreadsheets().values().get(spreadsheetId=os.environ["GOOGLE_SPREADSHEET_ID"],range=REGISTRO+"!A2:AD",valueRenderOption="FORMATTED_VALUE").execute().get("values",[])
         result=[]
         for idx,row in reversed(list(enumerate(rows,2))):
-            if len(row)<5 or str(row[4]).strip()!=dni: continue
+            if len(row)<5 or str(row[4]).strip().zfill(8)!=dni: continue
             row=row+[""]*max(0,30-len(row))
             result.append({"fila":idx,"fecha":row[0],"tipo":row[1],"nombre":row[2],"coordinador":row[3],"dni":row[4],"cadena":row[5],"motivo":row[26],"pdf":row[27],"total":row[28],"foto":row[29]})
             if len(result)>=limit: break
@@ -364,32 +397,45 @@ def registrar_cargo(cargo: str=Form(...), cargo_id: str=Form(...), foto: UploadF
             if not headers or len(headers[0])!=30 or [normalizar(x) for x in headers[0][26:]]!=["MOTIVO","ENLACE PDF","TOTAL MONTO","FOTO DEL PROMOTOR"]:
                 raise HTTPException(409,"Estructura del registro incompatible")
             drive=google("drive","v3")
-            existing=drive.files().list(q=f"trashed = false and appProperties has {{ key='cargo_id' and value='{uid}' }}",fields="files(id,name,appProperties),nextPageToken").execute()
-            if existing.get("files") or existing.get("nextPageToken"):
-                raise HTTPException(409,"Identificador ya utilizado; revisar cargo antes de reintentar")
+            huella=huella_cargo(c,rawfoto,rawfirma)
+            previos=archivos_cargo(drive,uid)
+            pdfs=[f for f in previos if f["appProperties"].get("tipo")=="pdf"]
+            if pdfs:
+                # Un intento anterior pudo escribir la fila aunque la respuesta se perdiera.
+                enlaces=sheets.get(spreadsheetId=sid,range=REGISTRO+"!AB2:AB",valueRenderOption="FORMATTED_VALUE").execute().get("values",[])
+                for fila,celda in enumerate(enlaces,2):
+                    registrado=next((f for f in pdfs if celda and f["id"] in str(celda[0])),None)
+                    if not registrado: continue
+                    if registrado["appProperties"].get("huella")!=huella:
+                        raise HTTPException(409,"Este cargo ya fue registrado con otros datos. Recarga la página para registrar uno nuevo")
+                    return {"persistido":True,"cargo_id":uid,"pdf":enlace(registrado),"total":calcular(c),"rango":f"{REGISTRO}!A{fila}:AD{fila}"}
+            # Reutilizar solo evidencias de un intento con exactamente los mismos datos.
+            reutilizables={f["appProperties"].get("tipo"):f for f in previos if not f.get("trashed") and f["appProperties"].get("huella")==huella}
             # Store original bytes, not recompressed evidence.
             with Image.open(BytesIO(rawfoto)) as im:
-                ext,mime={"JPEG":("jpg","image/jpeg"),"PNG":("png","image/png"),"WEBP":("webp","image/webp")}[im.format]
-            fecha=datetime.now(ZoneInfo("America/Lima")).strftime("%d/%m/%Y %H:%M:%S")
-            pdf=pdf_preliminar(c,sig,definitivo=True)
-            folder=carpeta_firmas(drive)
-            photo=subir_evidencia(drive,os.environ["GOOGLE_PHOTOS_FOLDER_ID"],uid+"."+ext,rawfoto,mime,uid,"foto")
-            signature=subir_evidencia(drive,folder,uid+".png",rawfirma,"image/png",uid,"firma")
-            document=subir_evidencia(drive,os.environ["GOOGLE_PDF_FOLDER_ID"],"CARGO_"+uid+".pdf",pdf,"application/pdf",uid,"pdf")
-            link=lambda x:x.get("webViewLink") or "https://drive.google.com/open?id="+x["id"]
-            row=fila_cargo(c,fecha,link(document),link(photo))
+                ext,mime=FORMATOS_FOTO[im.format]
+            ahora=datetime.now(ZoneInfo("America/Lima"))
+            if "pdf" in reutilizables:
+                # La fila debe llevar la misma fecha que el PDF ya generado.
+                ahora=datetime.fromisoformat(reutilizables["pdf"]["appProperties"]["fecha"])
+            fecha=ahora.strftime("%d/%m/%Y %H:%M:%S")
+            photo=reutilizables.get("foto") or subir_evidencia(drive,os.environ["GOOGLE_PHOTOS_FOLDER_ID"],uid+"."+ext,rawfoto,mime,uid,"foto",huella=huella)
+            if "firma" not in reutilizables:
+                subir_evidencia(drive,carpeta_firmas(drive),uid+".png",rawfirma,"image/png",uid,"firma",huella=huella)
+            document=reutilizables.get("pdf") or subir_evidencia(drive,os.environ["GOOGLE_PDF_FOLDER_ID"],"CARGO_"+uid+".pdf",pdf_preliminar(c,sig,definitivo=True,fecha=ahora),"application/pdf",uid,"pdf",huella=huella,fecha=ahora.isoformat())
+            row=fila_cargo(c,fecha,enlace(document),enlace(photo))
             result=sheets.append(spreadsheetId=sid,range=REGISTRO+"!A:AD",valueInputOption="RAW",insertDataOption="INSERT_ROWS",body={"values":[row]}).execute()
-            return {"persistido":True,"cargo_id":uid,"pdf":link(document),"total":calcular(c),"rango":result.get("updates",{}).get("updatedRange")}
+            return {"persistido":True,"cargo_id":uid,"pdf":enlace(document),"total":calcular(c),"rango":result.get("updates",{}).get("updatedRange")}
         except HTTPException: raise
-        except Exception:
+        except Exception as e:
             # Preserve potentially committed files after ambiguous network failures.
-            raise HTTPException(502,"Registro no confirmado. Revisar evidencias con identificador "+uid+" antes de reintentar")
+            logging.error("Registro %s no confirmado: %s",uid,type(e).__name__)
+            raise HTTPException(502,"Registro no confirmado. Vuelve a pulsar Registrar para reintentar sin duplicarlo. Identificador: "+uid)
 
 
 @app.on_event("startup")
 def storage_smoke_test():
     if os.getenv("RUN_STORAGE_SMOKE_TEST")!="true": return
-    import logging
     from uuid import uuid4
     from PIL import ImageDraw
     uid=str(uuid4())
@@ -419,5 +465,7 @@ def storage_smoke_test():
         if actual!=row: raise RuntimeError("Registro no coincide")
         logging.warning("STORAGE_SMOKE_OK: PDF, foto, firma y 30 columnas verificados")
     finally:
-        if tab is not None: sheets.batchUpdate(spreadsheetId=sid,body={"requests":[{"deleteSheet":{"sheetId":tab}}]}).execute()
-        for fid in ids: drive.files().update(fileId=fid,body={"trashed":True}).execute()
+        try:
+            if tab is not None: sheets.batchUpdate(spreadsheetId=sid,body={"requests":[{"deleteSheet":{"sheetId":tab}}]}).execute()
+        finally:
+            for fid in ids: drive.files().update(fileId=fid,body={"trashed":True}).execute()
