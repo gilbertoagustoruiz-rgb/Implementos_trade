@@ -1,6 +1,12 @@
 from fastapi.testclient import TestClient
 from app import app
 import pytest
+# Render ejecuta las pruebas al construir con las variables reales del servicio; no deben influir en ellas.
+@pytest.fixture(autouse=True)
+def entorno_limpio(monkeypatch):
+    from app import REQUIRED
+    for k in REQUIRED+("APP_SECRET_KEY","ENABLE_CARGO_WRITES","ENABLE_OAUTH_SETUP","RUN_STORAGE_SMOKE_TEST"):
+        monkeypatch.delenv(k,raising=False)
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setenv("APP_SECRET_KEY","test-only")
@@ -85,3 +91,145 @@ def test_write_gate(client,monkeypatch):
     monkeypatch.delenv("ENABLE_CARGO_WRITES",raising=False)
     r=client.post("/api/cargos",auth=("admin","test-only"),data={"cargo":"{}","cargo_id":"test"},files={"foto":("foto.png",b"x"),"firma":("firma.png",b"x")})
     assert r.status_code==503
+
+
+# Google simulado: guarda archivos y filas en memoria y permite provocar fallos.
+import json
+from io import BytesIO
+from PIL import Image,ImageDraw
+
+class Llamada:
+    def __init__(self,fn): self.execute=fn
+
+class GoogleFalso:
+    def __init__(self):
+        self.archivos=[]
+        self.filas=[]
+        self.fallo=None
+        self.promotores=[["COORDINADOR","NOMBRE","DNI","CADENA"],["C","P","01234567","TOTTUS"]]
+    def __call__(self,service,version): return self
+    def spreadsheets(self): return self
+    def values(self): return self
+    def files(self): return self
+    def get(self,spreadsheetId,range,**kw):
+        if "INFORMACION" in range: values=self.promotores
+        elif range.endswith("!A1:AD1"): values=[["x"]*26+["MOTIVO","ENLACE PDF","TOTAL MONTO","FOTO DEL PROMOTOR"]]
+        elif range.endswith("!AB2:AB"): values=[[f[27]] for f in self.filas]
+        elif range.endswith("!A2:AD"): values=self.filas
+        else: raise AssertionError(range)
+        return Llamada(lambda:{"values":values})
+    def append(self,body,**kw):
+        def ejecutar():
+            if self.fallo=="antes de la fila": raise TimeoutError()
+            self.filas+=body["values"]
+            if self.fallo=="después de la fila": raise TimeoutError()
+            return {"updates":{"updatedRange":"A2:AD2"}}
+        return Llamada(ejecutar)
+    def list(self,q,**kw):
+        if "FIRMAS DIGITALES" in q: return Llamada(lambda:{"files":[{"id":"carpeta"}]})
+        return Llamada(lambda:{"files":[f for f in self.archivos if "'"+f["appProperties"]["cargo_id"]+"'" in q]})
+    def create(self,body,media_body,**kw):
+        def ejecutar():
+            if self.fallo==body["appProperties"]["tipo"]: raise TimeoutError()
+            n=str(len(self.archivos))
+            f={"id":"archivo-"+n+"-id","webViewLink":"https://drive.test/archivo-"+n+"-id/view","trashed":False,"datos":media_body.getbytes(0,media_body.size()),**body}
+            self.archivos.append(f)
+            return f
+        return Llamada(ejecutar)
+    def tipos(self): return sorted(f["appProperties"]["tipo"] for f in self.archivos)
+
+@pytest.fixture
+def falso(monkeypatch):
+    import app
+    g=GoogleFalso()
+    monkeypatch.setattr(app,"google",g)
+    monkeypatch.setenv("ENABLE_CARGO_WRITES","true")
+    for k in app.REQUIRED: monkeypatch.setenv(k,"prueba")
+    return g
+
+def imagen(formato="PNG",**kw):
+    im=Image.new("RGB",(300,100),"white")
+    ImageDraw.Draw(im).line([(10,10),(80,80),(180,20)],fill="black",width=4)
+    b=BytesIO();im.save(b,format=formato,**kw)
+    return b.getvalue()
+
+UID="7d3c1f0e-1111-4222-8333-444455556666"
+def registrar(client,foto=None,**cambios):
+    cargo=dict(dni="01234567",contexto="ENTREGA",coordinador="C",nombre="P",cadena="TOTTUS",motivo="Otro",items=[{"indice":0,"cantidad":2,"talla":"34"}])
+    cargo.update(cambios)
+    return client.post("/api/cargos",auth=("admin","test-only"),data={"cargo":json.dumps(cargo),"cargo_id":UID},files={"foto":("foto",foto or imagen("JPEG")),"firma":("firma.png",imagen())})
+
+def test_registro_completo(client,falso):
+    foto=imagen("JPEG")
+    r=registrar(client,foto)
+    assert r.status_code==200 and r.json()["persistido"] and r.json()["total"]==84
+    assert falso.tipos()==["firma","foto","pdf"]
+    por_tipo={f["appProperties"]["tipo"]:f for f in falso.archivos}
+    assert por_tipo["foto"]["datos"]==foto
+    assert por_tipo["firma"]["datos"]==imagen()
+    assert por_tipo["pdf"]["datos"].startswith(b"%PDF-")
+    fila,=falso.filas
+    assert len(fila)==30 and fila[1:8]==["ENTREGA","P","C","01234567","TOTTUS",2,"34"]
+    assert fila[26:]==["Otro",por_tipo["pdf"]["webViewLink"],84,por_tipo["foto"]["webViewLink"]]
+
+@pytest.mark.parametrize("fallo",["foto","firma","pdf","antes de la fila","después de la fila"])
+def test_reintento_tras_fallo(client,falso,fallo):
+    falso.fallo=fallo
+    assert registrar(client).status_code==502
+    falso.fallo=None
+    r=registrar(client)
+    assert r.status_code==200 and r.json()["persistido"]
+    assert len(falso.filas)==1
+    assert falso.tipos()==["firma","foto","pdf"]
+    assert r.json()["pdf"]==falso.filas[0][27]
+
+def test_reintento_conserva_fecha_del_pdf(client,falso):
+    falso.fallo="antes de la fila"
+    registrar(client)
+    pdf=next(f for f in falso.archivos if f["appProperties"]["tipo"]=="pdf")
+    pdf["appProperties"]["fecha"]="2026-01-31T23:59:00-05:00"
+    falso.fallo=None
+    registrar(client)
+    assert falso.filas[0][0]=="31/01/2026 23:59:00"
+
+def test_reintento_con_datos_corregidos(client,falso):
+    falso.fallo="antes de la fila"
+    registrar(client)
+    falso.fallo=None
+    r=registrar(client,items=[{"indice":0,"cantidad":1,"talla":"36"}])
+    assert r.status_code==200 and falso.filas[0][6:8]==[1,"36"]
+    # La fila enlaza el PDF nuevo, no el del intento anterior.
+    assert falso.filas[0][27]==falso.archivos[-1]["webViewLink"] and len(falso.archivos)==6
+
+def test_cargo_registrado_no_se_sobrescribe(client,falso):
+    assert registrar(client).status_code==200
+    assert registrar(client).status_code==200
+    assert registrar(client,motivo="Cese Laboral").status_code==409
+    assert len(falso.filas)==1
+
+def test_foto_mpo_de_celular(client,falso):
+    foto=imagen("MPO",save_all=True,append_images=[Image.new("RGB",(300,100),"gray")])
+    assert Image.open(BytesIO(foto)).format=="MPO"
+    assert registrar(client,foto).status_code==200
+    assert next(f for f in falso.archivos if f["appProperties"]["tipo"]=="foto")["name"].endswith(".jpg")
+
+def test_observaciones_con_saltos_de_linea(client,falso,monkeypatch):
+    import app
+    textos=[]
+    original=app.Paragraph
+    monkeypatch.setattr(app,"Paragraph",lambda t,*a,**k:textos.append(t) or original(t,*a,**k))
+    assert registrar(client,observaciones="primera\nsegunda").status_code==200
+    assert "primera" in textos and "segunda" in textos
+
+def test_observaciones_largas_no_impiden_el_pdf(client,falso):
+    assert registrar(client,observaciones="a\n"*500).status_code==200
+
+def test_consulta_dni_sin_cero_inicial(client,falso):
+    falso.filas=[["f","ENTREGA","P","C","1234567","TOTTUS"]]
+    r=client.get("/api/cargos?dni=01234567",auth=("admin","test-only"))
+    assert len(r.json()["cargos"])==1
+
+def test_inicio_refleja_modo(client,monkeypatch):
+    assert "deshabilitada" in client.get("/").text
+    monkeypatch.setenv("ENABLE_CARGO_WRITES","true")
+    assert "deshabilitada" not in client.get("/").text
