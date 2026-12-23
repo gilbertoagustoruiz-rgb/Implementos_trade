@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import re
@@ -8,6 +9,7 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, StrictInt
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
+from resumen import normalizar, columna_producto, calcular_resumen, encabezados, solicitudes, HOJA_RESUMEN, HOJA_PENDIENTES
 
 app = FastAPI(title="Implementos Trade - pruebas", docs_url=None, redoc_url=None, openapi_url=None)
 security = HTTPBasic()
@@ -117,6 +119,10 @@ def registro():
 def estilo():
     return FileResponse("static/estilo.css", headers={"Cache-Control":"no-cache"})
 
+@app.get("/implementos.js")
+def implementos_js():
+    return FileResponse("static/implementos.js", headers={"Cache-Control":"no-cache"})
+
 @app.get("/consulta", dependencies=[Depends(auth)])
 def consulta():
     return FileResponse("static/consulta.html", headers={"Cache-Control":"no-store"})
@@ -159,11 +165,6 @@ def oauth_callback(request: Request, code: str = "", state: str = ""):
     response.delete_cookie("oauth_setup",path="/oauth/google/callback",secure=True,httponly=True,samesite="lax")
     return response
 
-
-import unicodedata
-
-def normalizar(value):
-    return "".join(c for c in unicodedata.normalize("NFD",str(value).strip().upper()) if unicodedata.category(c)!="Mn")
 
 def normalizar_dni(value):
     """Las celdas numéricas pierden los ceros iniciales; el DNI peruano siempre tiene 8 dígitos."""
@@ -280,7 +281,7 @@ def evidencia(raw, firma=False):
     except Exception:
         raise HTTPException(422,"Firma vacía o inválida" if firma else "Fotografía inválida")
 
-def pdf_preliminar(c, firma, definitivo=False, fecha=None):
+def pdf_preliminar(c, firma, definitivo=False, fecha=None, rectificado=None):
     from reportlab.lib.styles import ParagraphStyle
     from reportlab.lib.enums import TA_CENTER
     out=BytesIO()
@@ -317,6 +318,7 @@ def pdf_preliminar(c, firma, definitivo=False, fecha=None):
     obs=Table([[Paragraph("OBSERVACIONES",body)]]+[[Paragraph(x,body)] for x in lineas],colWidths=[535])
     obs.setStyle(TableStyle([("BOX",(0,0),(-1,-1),0.5,colors.black),("LINEBELOW",(0,0),(-1,0),0.5,colors.black),("TOPPADDING",(0,1),(-1,-1),1),("BOTTOMPADDING",(0,1),(-1,-2),1)]))
     story.extend([obs,Spacer(1,6),Paragraph("Doña Rosaura 164, Surco · www.belowgroup.com.pe",heading)])
+    if rectificado: story.append(Paragraph("DOCUMENTO RECTIFICADO EL "+rectificado.strftime("%d/%m/%Y %H:%M")+". Firma correspondiente al cargo original; no acredita aceptación de la rectificación.",small))
     doc.build(story)
     return out.getvalue()
 
@@ -342,6 +344,7 @@ from uuid import UUID
 from threading import Lock
 registro_lock=Lock()
 REGISTRO="'REGISTRO DE CARGOS DIGITALES'"
+HISTORIAL="'HISTORIAL DE MODIFICACIONES'"
 def fecha_hoja(fecha):
     """Número de serie de Google Sheets, en hora local."""
     return (fecha.replace(tzinfo=None)-datetime(1899,12,30)).total_seconds()/86400
@@ -382,8 +385,8 @@ def formato_fila(hoja, sid, fila):
     except Exception as e:
         logging.warning("Fila %s guardada sin formato: %s",fila,type(e).__name__)
 
-def subir_evidencia(drive, folder, nombre, raw, mime, cargo_id, tipo, **propiedades):
-    return drive.files().create(body={"name":nombre,"parents":[folder],"appProperties":{"cargo_id":cargo_id,"tipo":tipo,**propiedades}},media_body=MediaIoBaseUpload(BytesIO(raw),mimetype=mime,resumable=False),fields="id,webViewLink").execute()
+def subir_evidencia(drive, folder, nombre, raw, mime, cargo_id, tipo, descripcion=None, **propiedades):
+    return drive.files().create(body={**({"description":descripcion} if descripcion else {}),"name":nombre,"parents":[folder],"appProperties":{"cargo_id":cargo_id,"tipo":tipo,**propiedades}},media_body=MediaIoBaseUpload(BytesIO(raw),mimetype=mime,resumable=False),fields="id,webViewLink").execute()
 
 def archivos_cargo(drive, cargo_id):
     """Archivos subidos por intentos anteriores del mismo cargo, incluidos los de la papelera."""
@@ -404,35 +407,95 @@ def huella_cargo(c, foto, firma):
 def enlace(archivo):
     return archivo.get("webViewLink") or "https://drive.google.com/open?id="+archivo["id"]
 
-def carpeta_firmas(drive):
-    parent=os.environ["GOOGLE_PHOTOS_FOLDER_ID"]
-    result=drive.files().list(q=f"'{parent}' in parents and name = 'FIRMAS DIGITALES' and mimeType = 'application/vnd.google-apps.folder' and trashed = false",fields="files(id),nextPageToken",pageSize=100).execute()
+def subcarpeta(drive, parent, nombre):
+    result=drive.files().list(q=f"'{parent}' in parents and name = '{nombre}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false",fields="files(id),nextPageToken",pageSize=100).execute()
     files=result.get("files",[])
-    if len(files)>1 or result.get("nextPageToken"): raise HTTPException(409,"Carpeta de firmas ambigua")
+    if len(files)>1 or result.get("nextPageToken"): raise HTTPException(409,"Hay más de una carpeta "+nombre)
     if files: return files[0]["id"]
-    return drive.files().create(body={"name":"FIRMAS DIGITALES","mimeType":"application/vnd.google-apps.folder","parents":[parent]},fields="id").execute()["id"]
+    return drive.files().create(body={"name":nombre,"mimeType":"application/vnd.google-apps.folder","parents":[parent]},fields="id").execute()["id"]
+
+def carpeta_firmas(drive):
+    return subcarpeta(drive,os.environ["GOOGLE_PHOTOS_FOLDER_ID"],"FIRMAS DIGITALES")
+
+def carpeta_respaldos(drive):
+    """La misma carpeta que usa la app anterior, junto a la de PDF."""
+    parents=drive.files().get(fileId=os.environ["GOOGLE_PDF_FOLDER_ID"],fields="parents").execute().get("parents")
+    if not parents: raise HTTPException(409,"No se encontró la carpeta principal de los cargos")
+    return subcarpeta(drive,parents[0],"RESPALDOS CARGOS - RESTRINGIDO")
+
+def leer_registro(sheets, sid, **opciones):
+    return sheets.get(spreadsheetId=sid,range=REGISTRO+"!A2:AD",**opciones).execute().get("values",[])
+
+def actualizar_resumen(hoja, sid):
+    """Recalcula RESUMEN y PENDIENTES. El cargo ya está guardado: un fallo se registra y se corrige en la siguiente actualización."""
+    try:
+        meta=hoja.get(spreadsheetId=sid,fields="sheets(properties(sheetId,title,gridProperties(rowCount)))").execute()["sheets"]
+        propiedades={x["properties"]["title"]:x["properties"] for x in meta}
+        for titulo,esperado in encabezados(CATALOGO).items():
+            actual=hoja.values().get(spreadsheetId=sid,range=f"'{titulo}'!A2:AH2").execute().get("values",[[]])[0]
+            if [normalizar(x) for x in actual]!=[normalizar(x) for x in esperado]: raise ValueError("Encabezados distintos en "+titulo)
+        resumen,pendientes=calcular_resumen(leer_registro(hoja.values(),sid,valueRenderOption="UNFORMATTED_VALUE"),CATALOGO)
+        hoja.batchUpdate(spreadsheetId=sid,body={"requests":solicitudes(HOJA_RESUMEN,propiedades[HOJA_RESUMEN],resumen)+solicitudes(HOJA_PENDIENTES,propiedades[HOJA_PENDIENTES],pendientes)}).execute()
+        return True
+    except Exception as e:
+        logging.error("Resumen no actualizado: %s %s",type(e).__name__,e if isinstance(e,ValueError) else "")
+        return False
+
+def comparar_resumen():
+    """Diferencias entre lo que calcularía esta app y lo que hay en las pestañas; solo lectura y sin datos personales."""
+    sid=os.environ["GOOGLE_SPREADSHEET_ID"]
+    sheets=google("sheets","v4").spreadsheets().values()
+    calculado=calcular_resumen(leer_registro(sheets,sid,valueRenderOption="UNFORMATTED_VALUE"),CATALOGO)
+    salida={}
+    for titulo,filas in zip((HOJA_RESUMEN,HOJA_PENDIENTES),calculado):
+        actuales=sheets.get(spreadsheetId=sid,range=f"'{titulo}'!A3:AH",valueRenderOption="UNFORMATTED_VALUE").execute().get("values",[])
+        clave=lambda f:tuple(str(round(x,4) if isinstance(x,float) else x).strip().removesuffix(".0") for x in f)
+        a,b={clave(f) for f in filas},{clave(f) for f in actuales}
+        salida[titulo]={"calculadas":len(filas),"actuales":len(actuales),"solo_calculadas":len(a-b),"solo_actuales":len(b-a)}
+    return salida
 
 @app.get("/api/cargos",dependencies=[Depends(auth)])
 def consultar_cargos(dni: str, limit: int=50):
     if not re.fullmatch(r"[0-9]{8}",dni) or not 1<=limit<=100: raise HTTPException(422,"Filtro inválido")
     try:
-        rows=google("sheets","v4").spreadsheets().values().get(spreadsheetId=os.environ["GOOGLE_SPREADSHEET_ID"],range=REGISTRO+"!A2:AD",valueRenderOption="FORMATTED_VALUE").execute().get("values",[])
+        sid=os.environ["GOOGLE_SPREADSHEET_ID"]
+        sheets=google("sheets","v4").spreadsheets().values()
+        rows=leer_registro(sheets,sid,valueRenderOption="FORMATTED_VALUE")
+        propios=pdfs_propios(dni)
         result=[]
+        nombres=set()
         for idx,row in reversed(list(enumerate(rows,2))):
             if len(row)<5 or normalizar_dni(row[4])!=dni: continue
             row=row+[""]*max(0,30-len(row))
+            nombres.add(normalizar(row[2]))
+            if len(result)>=limit: continue
             items=[]
             for n,(nombre,*_) in enumerate(CATALOGO):
-                col=6+2*n if n<7 else 13+n
+                col=columna_producto(n)
                 if str(row[col]).strip() not in ("","0"):
-                    items.append({"nombre":nombre,"cantidad":row[col],"talla":row[col+1] if n<7 else ""})
-            result.append({"fila":idx,"fecha":row[0],"tipo":row[1],"nombre":row[2],"coordinador":row[3],"dni":dni,"items":items,"cadena":row[5],"motivo":row[26],"pdf":row[27],"total":row[28],"foto":row[29]})
-            if len(result)>=limit: break
+                    items.append({"indice":n,"nombre":nombre,"cantidad":row[col],"talla":row[col+1] if n<7 else ""})
+            pdf_id=id_archivo(row[27])
+            result.append({"fila":idx,"fecha":row[0],"tipo":row[1],"nombre":row[2],"coordinador":row[3],"dni":dni,"items":items,"cadena":row[5],"motivo":row[26],"pdf":row[27],"total":row[28],"foto":row[29],"rectificable":pdf_id if pdf_id in propios else ""})
+        _,saldos=calcular_resumen(rows,CATALOGO)
+        pendientes=[{"nombre":CATALOGO[n][0],"cantidad":f[5+2*n]} for f in saldos if normalizar(f[2]) in nombres for n in range(13) if f[5+2*n]]
         from fastapi.responses import JSONResponse
-        return JSONResponse({"cargos":result},headers={"Cache-Control":"no-store, private"})
+        return JSONResponse({"cargos":result,"pendientes":pendientes},headers={"Cache-Control":"no-store, private"})
     except HTTPException: raise
     except Exception: raise HTTPException(502,"No se pudo consultar el registro")
 
+
+def id_archivo(url):
+    m=re.search(r"/d/([\w-]+)|[?&]id=([\w-]+)",str(url))
+    return (m[1] or m[2]) if m else ""
+
+def pdfs_propios(dni):
+    """PDF generados por esta app. Los de la app anterior se rectifican desde la hoja, con su menú Cargo Digital."""
+    try:
+        files=google("drive","v3").files().list(q=f"appProperties has {{ key='dni' and value='{dni}' }} and trashed = false",fields="files(id)",pageSize=100).execute().get("files",[])
+        return {f["id"] for f in files}
+    except Exception as e:
+        logging.warning("Consulta sin rectificación: %s",type(e).__name__)
+        return set()
 
 def escritura_habilitada():
     return os.getenv("ENABLE_CARGO_WRITES","").lower()=="true"
@@ -472,7 +535,7 @@ def registrar_cargo(cargo: str=Form(...), cargo_id: str=Form(...), foto: UploadF
                     if not registrado: continue
                     if registrado["appProperties"].get("huella")!=huella:
                         raise HTTPException(409,"Este cargo ya fue registrado con otros datos. Recarga la página para registrar uno nuevo")
-                    return {"persistido":True,"cargo_id":uid,"pdf":enlace(registrado),"total":calcular(c),"rango":f"{REGISTRO}!A{fila}:AD{fila}"}
+                    return {"persistido":True,"resumen":actualizar_resumen(hoja,sid),"cargo_id":uid,"pdf":enlace(registrado),"total":calcular(c),"rango":f"{REGISTRO}!A{fila}:AD{fila}"}
             # Reutilizar solo evidencias de un intento con exactamente los mismos datos.
             reutilizables={f["appProperties"].get("tipo"):f for f in previos if not f.get("trashed") and f["appProperties"].get("huella")==huella}
             # Store original bytes, not recompressed evidence.
@@ -484,18 +547,79 @@ def registrar_cargo(cargo: str=Form(...), cargo_id: str=Form(...), foto: UploadF
                 ahora=datetime.fromisoformat(reutilizables["pdf"]["appProperties"]["fecha"])
             photo=reutilizables.get("foto") or subir_evidencia(drive,os.environ["GOOGLE_PHOTOS_FOLDER_ID"],nombre_archivo(c.nombre,c.dni)+"."+ext,rawfoto,mime,uid,"foto",huella=huella)
             if "firma" not in reutilizables:
-                subir_evidencia(drive,carpeta_firmas(drive),nombre_archivo("FIRMA",c.nombre,c.dni)+".png",rawfirma,"image/png",uid,"firma",huella=huella)
-            document=reutilizables.get("pdf") or subir_evidencia(drive,os.environ["GOOGLE_PDF_FOLDER_ID"],nombre_archivo("CARGO",normalizar(c.contexto),c.nombre,c.dni)+".pdf",pdf_preliminar(c,sig,definitivo=True,fecha=ahora),"application/pdf",uid,"pdf",huella=huella,fecha=ahora.isoformat())
+                subir_evidencia(drive,carpeta_firmas(drive),nombre_archivo("FIRMA",c.nombre,c.dni)+".png",rawfirma,"image/png",uid,"firma",descripcion=c.model_dump_json(),huella=huella)
+            document=reutilizables.get("pdf") or subir_evidencia(drive,os.environ["GOOGLE_PDF_FOLDER_ID"],nombre_archivo("CARGO",normalizar(c.contexto),c.nombre,c.dni)+".pdf",pdf_preliminar(c,sig,definitivo=True,fecha=ahora),"application/pdf",uid,"pdf",huella=huella,fecha=ahora.isoformat(),dni=c.dni)
             row=fila_cargo(c,fecha_hoja(ahora),enlace(document),enlace(photo))
             result=sheets.append(spreadsheetId=sid,range=REGISTRO+"!A:AD",valueInputOption="RAW",insertDataOption="INSERT_ROWS",body={"values":[row]}).execute()
             fila=re.search(r"![A-Z]+([0-9]+)",result.get("updates",{}).get("updatedRange",""))
             if fila: formato_fila(hoja,sid,int(fila[1]))
-            return {"persistido":True,"cargo_id":uid,"pdf":enlace(document),"total":calcular(c),"rango":result.get("updates",{}).get("updatedRange")}
+            return {"persistido":True,"resumen":actualizar_resumen(hoja,sid),"cargo_id":uid,"pdf":enlace(document),"total":calcular(c),"rango":result.get("updates",{}).get("updatedRange")}
         except HTTPException: raise
         except Exception as e:
             # Preserve potentially committed files after ambiguous network failures.
             logging.error("Registro %s no confirmado: %s",uid,type(e).__name__)
             raise HTTPException(502,"Registro no confirmado. Vuelve a pulsar Registrar para reintentar sin duplicarlo. Identificador: "+uid)
+
+
+class Rectificacion(BaseModel):
+    pdf_id: str = Field(pattern=r"^[\w-]{1,100}$")
+    responsable: str = Field(min_length=3,max_length=100)
+    items: list[Item]
+
+@app.post("/api/cargos/rectificar",dependencies=[Depends(auth)])
+def rectificar_cargo(r: Rectificacion):
+    """Corrige tallas y cantidades: guarda la versión anterior del PDF, anota el cambio y conserva la firma original."""
+    if not escritura_habilitada():
+        raise HTTPException(503,"Registro definitivo deshabilitado durante pruebas")
+    if not r.responsable.strip(): raise HTTPException(422,"Indica quién hace la corrección")
+    with registro_lock:
+        try:
+            sid=os.environ["GOOGLE_SPREADSHEET_ID"]
+            hoja=google("sheets","v4").spreadsheets()
+            sheets=hoja.values()
+            if not encabezado_valido(sheets.get(spreadsheetId=sid,range=REGISTRO+"!A1:AD1").execute().get("values",[])):
+                raise HTTPException(409,"Estructura del registro incompatible")
+            filas=[(n,f) for n,f in enumerate(leer_registro(sheets,sid,valueRenderOption="UNFORMATTED_VALUE"),2) if len(f)>27 and id_archivo(f[27])==r.pdf_id]
+            if len(filas)!=1: raise HTTPException(409,"No se encontró una única fila con ese PDF en el registro")
+            numero_fila,fila=filas[0]
+            drive=google("drive","v3")
+            pdf=drive.files().get(fileId=r.pdf_id,fields="id,name,appProperties").execute()
+            propiedades=pdf.get("appProperties",{})
+            firma=next((f for f in archivos_cargo(drive,propiedades["cargo_id"]) if f["appProperties"].get("tipo")=="firma" and f["appProperties"].get("huella")==propiedades.get("huella") and not f.get("trashed")),None) if propiedades.get("cargo_id") else None
+            if not firma: raise HTTPException(409,"Este cargo se corrige desde la hoja, con el menú Cargo Digital")
+            original=CargoCompleto.model_validate_json(drive.files().get(fileId=firma["id"],fields="description").execute()["description"])
+            nuevo=original.model_copy(update={"items":r.items})
+            total=calcular(nuevo)
+            if any(i.indice not in PERMITIDOS[CANALES[normalizar(nuevo.cadena)]] for i in nuevo.items):
+                raise HTTPException(422,"Implementos no permitidos para la cadena")
+            corregida=fila_cargo(nuevo,fila[0],fila[27],"")[6:26]
+            anterior=(fila+[""]*30)[6:26]
+            titulos=encabezado_registro()[6:26]
+            texto=lambda v:"" if v in ("",0,None) else str(v)
+            cambios=[[titulos[n],anterior[n],corregida[n]] for n in range(20) if texto(anterior[n])!=texto(corregida[n])]
+            if not cambios: raise HTTPException(422,"No hay cambios que guardar")
+            ahora=datetime.now(ZoneInfo("America/Lima"))
+            documento=pdf_preliminar(nuevo,evidencia(drive.files().get_media(fileId=firma["id"]).execute(),True),definitivo=True,fecha=datetime.fromisoformat(propiedades["fecha"]),rectificado=ahora)
+            drive.files().copy(fileId=r.pdf_id,body={"name":f"VERSION_{r.pdf_id}_{ahora:%Y%m%d_%H%M%S}.pdf","parents":[carpeta_respaldos(drive)],"appProperties":{"tipo":"version","dni":"-"}},fields="id").execute()
+            historial=sheets.append(spreadsheetId=sid,range=HISTORIAL+"!A:F",valueInputOption="RAW",insertDataOption="INSERT_ROWS",body={"values":[[fecha_hoja(ahora),r.responsable.strip()+" (app Render)",r.pdf_id,numero_fila,json.dumps(cambios,ensure_ascii=False),"EN PROCESO"]]}).execute()
+            drive.files().update(fileId=r.pdf_id,media_body=MediaIoBaseUpload(BytesIO(documento),mimetype="application/pdf",resumable=False),fields="id").execute()
+            sheets.batchUpdate(spreadsheetId=sid,body={"valueInputOption":"RAW","data":[{"range":f"{REGISTRO}!G{numero_fila}:Z{numero_fila}","values":[corregida]},{"range":f"{REGISTRO}!AC{numero_fila}","values":[[total]]}]}).execute()
+            marcar_historial(hoja,sid,historial)
+            return {"rectificado":True,"resumen":actualizar_resumen(hoja,sid),"total":total,"cambios":len(cambios)}
+        except HTTPException: raise
+        except Exception as e:
+            logging.error("Rectificación de %s no confirmada: %s",r.pdf_id,type(e).__name__)
+            raise HTTPException(502,"Corrección no confirmada. Vuelve a intentarlo")
+
+def marcar_historial(hoja, sid, respuesta):
+    """La corrección ya está aplicada: un fallo al anotar el estado no la invalida."""
+    try:
+        fila=int(re.search(r"![A-Z]+([0-9]+)",respuesta["updates"]["updatedRange"])[1])
+        hoja.values().update(spreadsheetId=sid,range=f"{HISTORIAL}!F{fila}",valueInputOption="RAW",body={"values":[["APLICADO"]]}).execute()
+        gid=next(x["properties"]["sheetId"] for x in hoja.get(spreadsheetId=sid,fields="sheets(properties(sheetId,title))").execute()["sheets"] if x["properties"]["title"]==HISTORIAL.strip("'"))
+        hoja.batchUpdate(spreadsheetId=sid,body={"requests":[{"repeatCell":{"range":{"sheetId":gid,"startRowIndex":fila-1,"endRowIndex":fila,"startColumnIndex":0,"endColumnIndex":1},"cell":{"userEnteredFormat":{"numberFormat":{"type":"DATE_TIME","pattern":"dd/MM/yyyy HH:mm"}}},"fields":"userEnteredFormat.numberFormat"}}]}).execute()
+    except Exception as e:
+        logging.warning("Historial sin marcar: %s",type(e).__name__)
 
 
 @app.on_event("startup")
@@ -529,7 +653,17 @@ def storage_smoke_test():
         actual=sheets.values().get(spreadsheetId=sid,range=title+"!A1:AD1",valueRenderOption="UNFORMATTED_VALUE").execute()["values"][0]
         # La fecha es decimal y puede variar en el último dígito.
         if actual[1:]!=row[1:] or abs(actual[0]-row[0])>1e-6: raise RuntimeError("Registro no coincide")
-        logging.warning("STORAGE_SMOKE_OK: PDF, foto, firma y 30 columnas verificados")
+        # Lo mismo que hacen el resumen y la rectificación, sobre la pestaña y el PDF temporales.
+        _,saldos=calcular_resumen(leer_registro(sheets.values(),sid,valueRenderOption="UNFORMATTED_VALUE"),CATALOGO)
+        sheets.batchUpdate(spreadsheetId=sid,body={"requests":[{"updateSheetProperties":{"properties":{"sheetId":tab,"gridProperties":{"rowCount":5,"columnCount":34}},"fields":"gridProperties(rowCount,columnCount)"}}]+solicitudes(HOJA_PENDIENTES,{"sheetId":tab,"gridProperties":{"rowCount":5}},saldos)}).execute()
+        escritos=sheets.values().get(spreadsheetId=sid,range=title+"!A3:AH",valueRenderOption="UNFORMATTED_VALUE").execute().get("values",[])
+        if len(escritos)!=max(1,len(saldos)) or (saldos and escritos[-1][1:]!=saldos[-1][1:]): raise RuntimeError("Resumen no coincide")
+        copia=drive.files().copy(fileId=ids[2],body={"name":"PRUEBA_TECNICA_"+uid+"_version","parents":[carpeta_respaldos(drive)],"appProperties":{"tipo":"version","dni":"-"}},fields="id").execute()
+        ids.append(copia["id"])
+        otro=pdf_preliminar(c,sig,definitivo=True,rectificado=datetime.now(ZoneInfo("America/Lima")))
+        drive.files().update(fileId=ids[2],media_body=MediaIoBaseUpload(BytesIO(otro),mimetype="application/pdf",resumable=False),fields="id").execute()
+        if drive.files().get_media(fileId=ids[2]).execute()!=otro or drive.files().get_media(fileId=copia["id"]).execute()!=pdf: raise RuntimeError("Rectificación no coincide")
+        logging.warning("STORAGE_SMOKE_OK: PDF, foto, firma, 30 columnas, resumen y rectificación verificados")
     finally:
         try:
             if tab is not None: sheets.batchUpdate(spreadsheetId=sid,body={"requests":[{"deleteSheet":{"sheetId":tab}}]}).execute()
@@ -546,6 +680,7 @@ def diagnostico_google():
     def revisar():
         try:
             logging.warning("GOOGLE_CHECK %s",verificar_google())
+            logging.warning("RESUMEN_CHECK %s",comparar_resumen())
         except RefreshError as e:
             logging.error("GOOGLE_CHECK_ERROR autorización de Google vencida o revocada: %s",e.args[0] if e.args else "")
         except Exception as e:
