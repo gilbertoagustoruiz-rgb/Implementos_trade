@@ -113,6 +113,10 @@ SCOPES = "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/
 def registro():
     return FileResponse("static/registro.html", headers={"Cache-Control":"no-store"})
 
+@app.get("/estilo.css")
+def estilo():
+    return FileResponse("static/estilo.css", headers={"Cache-Control":"no-cache"})
+
 @app.get("/consulta", dependencies=[Depends(auth)])
 def consulta():
     return FileResponse("static/consulta.html", headers={"Cache-Control":"no-store"})
@@ -342,8 +346,18 @@ def fecha_hoja(fecha):
     """Número de serie de Google Sheets, en hora local."""
     return (fecha.replace(tzinfo=None)-datetime(1899,12,30)).total_seconds()/86400
 
+def encabezado_registro():
+    esperado=["FECHA Y HORA","TIPO DE CARGO","NOMBRE COMPLETO","COORDINADOR","DNI","CADENA"]
+    for n,(nombre,*_) in enumerate(CATALOGO):
+        esperado+=[nombre]+(["TALLA - "+nombre] if n<7 else [])
+    return [normalizar(x) for x in esperado+["MOTIVO","ENLACE PDF","TOTAL MONTO","FOTO DEL PROMOTOR"]]
+
 def encabezado_valido(headers):
-    return bool(headers) and len(headers[0])==30 and [normalizar(x) for x in headers[0][26:]]==["MOTIVO","ENLACE PDF","TOTAL MONTO","FOTO DEL PROMOTOR"]
+    return bool(headers) and [normalizar(x) for x in headers[0]]==encabezado_registro()
+
+def nombre_archivo(*partes):
+    """Mismo formato de nombres que la app anterior: CARGO_ENTREGA_NOMBRE_COMPLETO_DNI."""
+    return "_".join(re.sub(r"\s+","_",re.sub(r'[\\/:*?"<>|]',"",p).strip()) for p in partes)
 
 def fila_cargo(c, fecha, pdf_url, foto_url):
     # Mismos tipos que las filas existentes (fecha, DNI y tallas numéricos, vacío si no
@@ -468,10 +482,10 @@ def registrar_cargo(cargo: str=Form(...), cargo_id: str=Form(...), foto: UploadF
             if "pdf" in reutilizables:
                 # La fila debe llevar la misma fecha que el PDF ya generado.
                 ahora=datetime.fromisoformat(reutilizables["pdf"]["appProperties"]["fecha"])
-            photo=reutilizables.get("foto") or subir_evidencia(drive,os.environ["GOOGLE_PHOTOS_FOLDER_ID"],uid+"."+ext,rawfoto,mime,uid,"foto",huella=huella)
+            photo=reutilizables.get("foto") or subir_evidencia(drive,os.environ["GOOGLE_PHOTOS_FOLDER_ID"],nombre_archivo(c.nombre,c.dni)+"."+ext,rawfoto,mime,uid,"foto",huella=huella)
             if "firma" not in reutilizables:
-                subir_evidencia(drive,carpeta_firmas(drive),uid+".png",rawfirma,"image/png",uid,"firma",huella=huella)
-            document=reutilizables.get("pdf") or subir_evidencia(drive,os.environ["GOOGLE_PDF_FOLDER_ID"],"CARGO_"+uid+".pdf",pdf_preliminar(c,sig,definitivo=True,fecha=ahora),"application/pdf",uid,"pdf",huella=huella,fecha=ahora.isoformat())
+                subir_evidencia(drive,carpeta_firmas(drive),nombre_archivo("FIRMA",c.nombre,c.dni)+".png",rawfirma,"image/png",uid,"firma",huella=huella)
+            document=reutilizables.get("pdf") or subir_evidencia(drive,os.environ["GOOGLE_PDF_FOLDER_ID"],nombre_archivo("CARGO",normalizar(c.contexto),c.nombre,c.dni)+".pdf",pdf_preliminar(c,sig,definitivo=True,fecha=ahora),"application/pdf",uid,"pdf",huella=huella,fecha=ahora.isoformat())
             row=fila_cargo(c,fecha_hoja(ahora),enlace(document),enlace(photo))
             result=sheets.append(spreadsheetId=sid,range=REGISTRO+"!A:AD",valueInputOption="RAW",insertDataOption="INSERT_ROWS",body={"values":[row]}).execute()
             fila=re.search(r"![A-Z]+([0-9]+)",result.get("updates",{}).get("updatedRange",""))

@@ -1,24 +1,244 @@
-<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Implementos Trade</title><style>body{font:16px system-ui;background:#eef2f6;color:#172b40;margin:0}main{max-width:760px;margin:auto;padding:20px}section{background:white;border-radius:12px;padding:18px;margin:14px 0}label{display:block;margin:12px 0}input,select,textarea,button{font:inherit;padding:9px;max-width:100%;box-sizing:border-box}input:not([type=checkbox]),select,textarea{width:100%}button{background:#173b60;color:white;border:0;border-radius:6px}canvas{width:100%;height:160px;border:1px solid #aaa;touch-action:none}small{color:#526579}.item{border-top:1px solid #ddd;padding:10px 0}.fields{display:grid;grid-template-columns:1fr 1fr;gap:10px}.product-card{display:grid;grid-template-columns:1.8fr 1fr 1fr;align-items:center;gap:12px;border:1px solid #e0e4e8;border-radius:12px;padding:12px;margin:8px 0}.product-card label{font-size:12px;margin:0}.product-card input,.product-card select{margin-top:5px;border:1px solid #d5dbe2;border-radius:7px}.product-card :disabled{background:#f5f7fa;color:#718096}.price{display:block;color:#b50938;font-weight:700;font-size:13px;margin-top:6px}#total{display:block;text-align:right;padding:14px;font-size:22px}@media(max-width:480px){.product-card{grid-template-columns:1fr 1fr}.product-card>div{grid-column:1/-1}}</style><main><h1>Implementos Trade</h1><nav><b>Registrar cargo</b> · <a href="/consulta">Consultar por DNI</a></nav><p id="modo">Entorno de pruebas · No guarda registros</p><form id="form"><section><h2>Datos del cargo</h2><label>Tipo<select id="tipo"><option>ENTREGA</option><option>DEVOLUCIÓN</option></select></label><label>Coordinador<input required id="coordinador"></label><label>Promotor<input required id="nombre"></label><label>DNI<input id="dni" readonly required pattern="[0-9]{8}" maxlength="8" inputmode="numeric"></label><label>Cadena<input required id="cadena"></label><label>Motivo<select required id="motivo"><option value="">Seleccione motivo</option><option>Personal Nuevo (Menos de 1 mes de haber ingresado)</option><option>Cambio de cadena</option><option>Reposición por Pérdida</option><option>Devolucion de uniforme</option><option>Deteriorado o Desgastado (Uso mayor a 6 meses)</option><option>Cese Laboral</option><option>Renovación de uniforme</option><option>Otro</option></select></label><label>Observaciones<textarea id="observaciones" maxlength="1000"></textarea></label></section><section><h2>Implementos</h2><div id="items"></div><strong id="total">S/ 0</strong></section><section><h2>Evidencias</h2><label>Fotografía<input id="foto" type="file" accept="image/jpeg,image/png,image/webp" capture="environment" required></label><label>Firma manuscrita</label><canvas id="firma" width="700" height="160"></canvas><button type="button" id="clear">Limpiar firma</button></section><button id="submit">Generar PDF de prueba</button> <button type="button" id="save" hidden>Registrar cargo definitivo</button><p id="status" role="status"></p></form></main><script>
-const $=id=>document.getElementById(id);let cargoId=crypto.randomUUID();fetch('/health').then(r=>r.json()).then(d=>{$('save').hidden=!d.writes_enabled;if(d.writes_enabled){$('modo').textContent='Los cargos se guardan en Google Drive y Sheets.';$('submit').textContent='Vista previa del PDF'}}).catch(()=>{});let catalog=[],signed=false;const cv=$('firma'),ctx=cv.getContext('2d');let drawing=false;function ajustarFirma(){if(signed)return;const r=cv.getBoundingClientRect(),s=Math.max(2,window.devicePixelRatio||1);cv.width=Math.round(r.width*s);cv.height=Math.round(r.height*s)}ajustarFirma();window.addEventListener('resize',ajustarFirma);function point(e){const r=cv.getBoundingClientRect();return [(e.clientX-r.left)*cv.width/r.width,(e.clientY-r.top)*cv.height/r.height]}cv.onpointerdown=e=>{drawing=true;cv.setPointerCapture(e.pointerId);ctx.beginPath();ctx.moveTo(...point(e))};cv.onpointermove=e=>{if(drawing){ctx.lineWidth=2*cv.height/cv.getBoundingClientRect().height;ctx.lineCap='round';ctx.lineTo(...point(e));ctx.stroke();signed=true}};cv.onpointerup=cv.onpointercancel=()=>drawing=false;$('clear').onclick=()=>{ctx.clearRect(0,0,cv.width,cv.height);signed=false;ajustarFirma()};
-const sizes=i=>[0,4].includes(i)?['28','30','32','34','36','38','40','42','44']:i===3?['36','37','38','39','40','41','42','43','44','45']:['S','M','L','XL','XXL','XXXL'];
-const channels={'TOTTUS':'AUTO','FALABELLA':'TXD','RIPLEY':'TXD','PLAZA VEA':'AUTO','OECHSLE':'TXD','CENCOSUD':'AUTO','ESTILOS':'TXD','CONECTA':'AUTO','SODIMAC':'AUTO','HIRAOKA':'TXD'};
-const allowed={AUTO:[0,1,2,3,8,9,10,11,12],TXD:[4,5,6,7,8,9]};
-function selected(){return catalog.filter(x=>$('q'+x.indice)&&!$('q'+x.indice).disabled&&$('q'+x.indice).valueAsNumber>0).map(x=>({indice:x.indice,cantidad:$('q'+x.indice).valueAsNumber,talla:$('t'+x.indice)?.value||''}))}
-function total(){ $('total').textContent='S/ '+selected().reduce((s,x)=>s+x.cantidad*catalog.find(p=>p.indice===x.indice).precio,0).toFixed(2)}
-function limits(){catalog.forEach(x=>{const q=$('q'+x.indice);if(!q)return;const max=$('tipo').value==='ENTREGA'?x.max_entrega:x.max_devolucion;q.max=max;$('l'+x.indice).textContent='Cantidad (máx. '+max+')';if(q.valueAsNumber>max)q.value=max});total()}
-function renderItems(){const root=$('items');root.replaceChildren();const cadena=$('cadena').value.trim(),channel=channels[cadena.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase()];if(!channel){root.textContent=cadena?'La cadena '+cadena+' no tiene implementos configurados.':'Selecciona una cadena para visualizar los implementos correspondientes.';total();return}for(const x of catalog.filter(p=>allowed[channel].includes(p.indice))){const d=document.createElement('div');d.className='product-card';const name=document.createElement('div');const title=document.createElement('strong');title.textContent=x.nombre;const price=document.createElement('span');price.className='price';price.textContent='S/ '+x.precio.toFixed(2);name.append(title,price);const tl=document.createElement('label');tl.textContent=x.talla?'Talla *':'Talla';const ql=document.createElement('label');const caption=document.createElement('span');caption.id='l'+x.indice;ql.append(caption);const q=document.createElement('input');q.type='number';q.min=0;q.step=1;q.value=0;q.id='q'+x.indice;q.disabled=x.talla;q.oninput=()=>{if(q.valueAsNumber>Number(q.max))q.value=q.max;if(q.valueAsNumber<0)q.value=0;total()};ql.append(q);if(x.talla){const t=document.createElement('select');t.id='t'+x.indice;t.add(new Option('Ninguno',''));for(const size of sizes(x.indice))t.add(new Option(size,size));t.onchange=()=>{q.disabled=!t.value;if(!t.value)q.value=0;else if(!(q.valueAsNumber>0))q.value=1;total()};tl.append(t)}else{const t=document.createElement('input');t.value='No aplica';t.disabled=true;tl.append(t)}d.append(name,tl,ql);root.append(d)}limits()}
-$('tipo').onchange=limits;
-$('form').addEventListener('change',e=>{if(['cadena','coordinador','nombre'].includes(e.target.id))renderItems()});
-fetch('/api/catalogo').then(r=>{if(!r.ok)throw Error();return r.json()}).then(data=>{catalog=data;renderItems()}).catch(()=>{$('status').textContent='No se pudo cargar el catálogo.'});
-function problema(){if(!signed)return 'Firma obligatoria';const falta=catalog.find(x=>$('t'+x.indice)?.value&&!($('q'+x.indice).valueAsNumber>0));if(falta)return 'Indica la cantidad de '+falta.nombre;if(!selected().length)return 'Selecciona al menos un implemento';return ''}
-// Las fotos de celular pueden superar el límite del servidor; si el navegador no puede reducirla se envía la original.
-async function reducirFoto(file){try{const im=await createImageBitmap(file),k=Math.min(1,2000/Math.max(im.width,im.height));if(k===1&&file.size<3e6)return file;const c=document.createElement('canvas');c.width=Math.round(im.width*k);c.height=Math.round(im.height*k);const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);x.drawImage(im,0,0,c.width,c.height);return await new Promise(ok=>c.toBlob(b=>ok(b||file),'image/jpeg',.88))}catch{return file}}
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cargo Digital de Implementos</title>
+<link rel="stylesheet" href="/estilo.css">
+<main>
+<header>
+<span class="insignia">REGISTRO DIGITAL</span>
+<h1>CARGO DE <span id="titulo">ENTREGA</span> DE IMPLEMENTOS PROMOTORÍA PARAÍSO</h1>
+<p>IMPLEMENTOS – PROMOTORÍA PARAÍSO</p>
+</header>
+<nav><a href="/registro" aria-current="page">Registrar cargo</a><a href="/consulta">Consultar por DNI</a></nav>
+<form id="form" class="contenido">
+<p class="nota" id="pruebas" style="margin:0 0 16px" hidden>Entorno de pruebas: solo se puede generar la vista previa, no se guardan registros.</p>
+<p class="legal">De acuerdo a lo estipulado en la <b>Ley de Seguridad y Salud 29783</b> ocupacional Título V Cap. 1 Art. 60. Los Empleadores proporcionarán a sus empleados Equipos de Protección adecuados, según el tipo de trabajo y riesgo específico presentes en el desempeño de sus funciones.</p>
+<fieldset>
+<legend class="etiqueta">Tipo de cargo <i>*</i></legend>
+<div class="tipo">
+<label><input type="radio" name="tipo" value="ENTREGA" checked><span>ENTREGA</span></label>
+<label><input type="radio" name="tipo" value="DEVOLUCIÓN"><span>DEVOLUCIÓN</span></label>
+</div>
+</fieldset>
+<section>
+<h2><span>1</span>Datos del promotor</h2>
+<div class="campos">
+<label>Coordinador <i>*</i><select id="coordinador" required disabled><option value="">Cargando…</option></select></label>
+<label>Nombre del promotor <i>*</i><select id="nombre" required disabled><option value="">Primero seleccione coordinador</option></select></label>
+<label>DNI <i>*</i><input id="dni" readonly placeholder="Se completa con el promotor"></label>
+<label>Cadena <i>*</i><select id="cadena" required disabled><option value="">Seleccione cadena</option></select></label>
+<label class="ancho">Fecha de registro<input id="fecha" disabled></label>
+</div>
+</section>
+<section>
+<h2><span>2</span>Detalle de implementos</h2>
+<div id="items"></div>
+<div class="total">Total valorizado<strong id="total">S/ 0.00</strong></div>
+<p class="nota">Selecciona únicamente los implementos a registrar indicando la talla y cantidad. Las cantidades máximas varían según el tipo de cargo.</p>
+</section>
+<section>
+<h2><span>3</span>Motivo y observaciones</h2>
+<div class="campos">
+<label class="ancho">Motivo <i>*</i><select id="motivo" required>
+<option value="">Seleccione motivo</option>
+<option>Personal Nuevo (Menos de 1 mes de haber ingresado)</option>
+<option>Cambio de cadena</option>
+<option>Reposición por Pérdida</option>
+<option>Devolucion de uniforme</option>
+<option>Deteriorado o Desgastado (Uso mayor a 6 meses)</option>
+<option>Cese Laboral</option>
+<option>Renovación de uniforme</option>
+<option>Otro</option>
+</select></label>
+<label class="ancho">Observaciones<textarea id="observaciones" maxlength="1000"></textarea></label>
+</div>
+</section>
+<section>
+<h2><span>4</span>Fotografía y firma</h2>
+<label>Fotografía del promotor <i>*</i><input id="foto" type="file" accept="image/jpeg,image/png,image/webp" capture="environment" required></label>
+<img id="previa" alt="Fotografía elegida" hidden>
+<div class="etiqueta" style="margin-top:16px">Firma del promotor <i>*</i></div>
+<canvas id="firma" aria-label="Espacio para firmar"></canvas>
+<button type="button" class="enlace" id="clear">Limpiar firma</button>
+</section>
+<div class="acciones">
+<button type="button" class="principal" id="save" hidden>Registrar cargo</button>
+<button id="submit">Vista previa del PDF</button>
+</div>
+<p id="status" role="status"></p>
+</form>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const tipo=()=>document.querySelector('[name=tipo]:checked').value;
+const normalizar=t=>t.trim().normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase();
+function estado(texto,clase=''){$('status').className=clase;$('status').textContent=texto}
+
+const canales={'TOTTUS':'AUTO','FALABELLA':'TXD','RIPLEY':'TXD','PLAZA VEA':'AUTO','OECHSLE':'TXD','CENCOSUD':'AUTO','ESTILOS':'TXD','CONECTA':'AUTO','SODIMAC':'AUTO','HIRAOKA':'TXD'};
+const permitidos={AUTO:[0,1,2,3,8,9,10,11,12],TXD:[4,5,6,7,8,9]};
+const tallas=i=>[0,4].includes(i)?['28','30','32','34','36','38','40','42','44']:i===3?['36','37','38','39','40','41','42','43','44','45']:['S','M','L','XL','XXL','XXXL'];
+let catalogo=[],cargoId=crypto.randomUUID();
+
+$('fecha').value=new Date().toLocaleDateString('es-PE',{timeZone:'America/Lima',day:'2-digit',month:'2-digit',year:'numeric'});
+
+// Implementos
+const elegidos=()=>catalogo.filter(x=>$('q'+x.indice)&&!$('q'+x.indice).disabled&&$('q'+x.indice).valueAsNumber>0).map(x=>({indice:x.indice,cantidad:$('q'+x.indice).valueAsNumber,talla:$('t'+x.indice)?.value||''}));
+function actualizarTotal(){
+  const items=elegidos();
+  $('total').textContent='S/ '+items.reduce((s,x)=>s+x.cantidad*catalogo.find(p=>p.indice===x.indice).precio,0).toFixed(2);
+  document.querySelectorAll('.producto').forEach(d=>d.classList.toggle('elegido',items.some(x=>x.indice===Number(d.dataset.indice))));
+}
+function actualizarLimites(){
+  $('titulo').textContent=tipo();
+  for(const x of catalogo){
+    const q=$('q'+x.indice);if(!q)continue;
+    const max=tipo()==='ENTREGA'?x.max_entrega:x.max_devolucion;
+    q.max=max;$('l'+x.indice).textContent='Cantidad (máx. '+max+')';
+    if(q.valueAsNumber>max)q.value=max;
+  }
+  actualizarTotal();
+}
+function tarjeta(x){
+  const d=document.createElement('div');d.className='producto';d.dataset.indice=x.indice;
+  const nombre=document.createElement('div'),titulo=document.createElement('strong'),precio=document.createElement('small');
+  titulo.textContent=x.nombre;precio.textContent='S/ '+x.precio.toFixed(2);nombre.append(titulo,precio);
+  const q=document.createElement('input');q.type='number';q.inputMode='numeric';q.min=0;q.step=1;q.value=0;q.id='q'+x.indice;q.disabled=x.talla;
+  q.oninput=()=>{if(q.valueAsNumber>Number(q.max))q.value=q.max;if(q.valueAsNumber<0)q.value=0;actualizarTotal()};
+  const etiquetaTalla=document.createElement('label'),etiquetaCantidad=document.createElement('label'),texto=document.createElement('span');
+  texto.id='l'+x.indice;etiquetaCantidad.append(texto,q);
+  if(x.talla){
+    const t=document.createElement('select');t.id='t'+x.indice;t.add(new Option('Ninguno',''));
+    for(const s of tallas(x.indice))t.add(new Option(s,s));
+    t.onchange=()=>{q.disabled=!t.value;if(!t.value)q.value=0;else if(!(q.valueAsNumber>0))q.value=1;actualizarTotal()};
+    etiquetaTalla.append('Talla',t);
+  }else{
+    const t=document.createElement('input');t.value='No aplica';t.disabled=true;etiquetaTalla.append('Talla',t);
+  }
+  d.append(nombre,etiquetaTalla,etiquetaCantidad);
+  return d;
+}
+function mostrarImplementos(){
+  const cadena=$('cadena').value,canal=canales[normalizar(cadena)];
+  if(canal)$('items').replaceChildren(...catalogo.filter(x=>permitidos[canal].includes(x.indice)).map(tarjeta));
+  else{
+    const p=document.createElement('p');p.className='aviso';
+    p.textContent=cadena?'La cadena '+cadena+' no tiene implementos configurados.':'Selecciona una cadena para visualizar los implementos correspondientes.';
+    $('items').replaceChildren(p);
+  }
+  actualizarLimites();
+}
+document.querySelectorAll('[name=tipo]').forEach(r=>r.onchange=actualizarLimites);
+$('cadena').onchange=mostrarImplementos;
+
+// Listas
+function opciones(select,valores,vacio){select.replaceChildren(new Option(vacio,''),...valores.map(v=>v instanceof Option?v:new Option(v,v)))}
+async function cargarListas(){
+  const [c,l]=await Promise.all(['/api/catalogo','/api/listas'].map(async u=>{const r=await fetch(u,{cache:'no-store'});if(!r.ok)throw Error();return r.json()}));
+  catalogo=c;
+  const orden=a=>[...new Set(a)].filter(Boolean).sort((x,y)=>x.localeCompare(y,'es'));
+  opciones($('coordinador'),orden(l.coordinadores),'Seleccione coordinador');
+  opciones($('cadena'),orden(l.cadenas),'Seleccione cadena');
+  $('coordinador').disabled=$('cadena').disabled=false;
+  $('coordinador').onchange=()=>{
+    const elegido=$('coordinador').value;
+    const lista=[...new Map(l.promotores.filter(p=>p.coordinador===elegido).map(p=>[p.nombre+'|'+p.dni,p])).values()].sort((a,b)=>a.nombre.localeCompare(b.nombre,'es'));
+    opciones($('nombre'),lista.map(p=>{
+      const homonimo=lista.filter(x=>x.nombre===p.nombre).length>1;
+      const o=new Option(homonimo?p.nombre+' · DNI '+p.dni:p.nombre,p.nombre);o.dataset.dni=p.dni;return o;
+    }),elegido?'Seleccione promotor':'Primero seleccione coordinador');
+    $('nombre').disabled=!elegido;$('dni').value='';
+  };
+  $('nombre').onchange=()=>{$('dni').value=$('nombre').selectedOptions[0]?.dataset.dni||''};
+}
+mostrarImplementos();
+cargarListas().then(mostrarImplementos).catch(()=>{estado('No se pudo leer la lista de promotores desde Google Sheets. Recarga la página; si continúa, avisa al administrador.','error');ocupado(true)});
+fetch('/health').then(r=>r.json()).then(d=>{$('save').hidden=!d.writes_enabled;$('pruebas').hidden=d.writes_enabled}).catch(()=>{});
+
+// Firma
+const cv=$('firma'),ctx=cv.getContext('2d');
+let firmado=false,dibujando=false;
+function ajustarFirma(){
+  if(firmado)return;
+  const r=cv.getBoundingClientRect(),s=Math.max(2,window.devicePixelRatio||1);
+  cv.width=Math.round(r.width*s);cv.height=Math.round(r.height*s);
+}
+function punto(e){const r=cv.getBoundingClientRect();return [(e.clientX-r.left)*cv.width/r.width,(e.clientY-r.top)*cv.height/r.height]}
+ajustarFirma();window.addEventListener('resize',ajustarFirma);
+cv.onpointerdown=e=>{dibujando=true;cv.setPointerCapture(e.pointerId);ctx.beginPath();ctx.moveTo(...punto(e))};
+cv.onpointermove=e=>{if(!dibujando)return;ctx.lineWidth=2*cv.height/cv.getBoundingClientRect().height;ctx.lineCap=ctx.lineJoin='round';ctx.lineTo(...punto(e));ctx.stroke();firmado=true};
+cv.onpointerup=cv.onpointercancel=()=>dibujando=false;
+$('clear').onclick=()=>{ctx.clearRect(0,0,cv.width,cv.height);firmado=false;ajustarFirma()};
+
+// Fotografía. Las de celular pueden superar el límite del servidor; si el navegador no puede reducirla se envía la original.
+async function reducirFoto(file){
+  try{
+    const im=await createImageBitmap(file),k=Math.min(1,2000/Math.max(im.width,im.height));
+    if(k===1&&file.size<3e6)return file;
+    const c=document.createElement('canvas');c.width=Math.round(im.width*k);c.height=Math.round(im.height*k);
+    const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);x.drawImage(im,0,0,c.width,c.height);
+    return await new Promise(ok=>c.toBlob(b=>ok(b||file),'image/jpeg',.88));
+  }catch{return file}
+}
+$('foto').onchange=()=>{
+  if($('previa').src)URL.revokeObjectURL($('previa').src);
+  const f=$('foto').files[0];$('previa').hidden=!f;
+  if(f)$('previa').src=URL.createObjectURL(f);else $('previa').removeAttribute('src');
+};
+
+// Envío
+function problema(){
+  if(!/^[0-9]{8}$/.test($('dni').value))return 'El DNI del promotor debe tener 8 dígitos; revisa el dato en INFORMACION';
+  const falta=catalogo.find(x=>$('t'+x.indice)?.value&&!($('q'+x.indice).valueAsNumber>0));
+  if(falta)return 'Indica la cantidad de '+falta.nombre;
+  if(!elegidos().length)return 'Selecciona al menos un implemento';
+  return firmado?'':'Falta la firma del promotor';
+}
 // Se conserva la foto reducida para que un reintento envíe exactamente los mismos datos.
 let fotoOriginal,fotoLista;
-async function datos(){const data=new FormData();data.append('cargo',JSON.stringify({dni:$('dni').value,contexto:$('tipo').value,coordinador:$('coordinador').value,nombre:$('nombre').value,cadena:$('cadena').value,motivo:$('motivo').value,observaciones:$('observaciones').value,items:selected()}));const original=$('foto').files[0];if(original!==fotoOriginal){fotoLista=await reducirFoto(original);fotoOriginal=original}const foto=fotoLista;data.append('foto',foto,foto.name||'foto.jpg');data.append('firma',await new Promise(resolve=>cv.toBlob(resolve,'image/png')),'firma.png');return data}
-async function enviar(url,data,mensaje){let r;try{r=await fetch(url,{method:'POST',body:data})}catch{throw Error('Sin conexión con el servidor. Vuelve a intentarlo.')}if(!r.ok){const d=await r.json().catch(()=>({}));throw Error(typeof d.detail==='string'?d.detail:mensaje)}return r}
+async function datos(){
+  const data=new FormData();
+  data.append('cargo',JSON.stringify({dni:$('dni').value,contexto:tipo(),coordinador:$('coordinador').value,nombre:$('nombre').value,cadena:$('cadena').value,motivo:$('motivo').value,observaciones:$('observaciones').value,items:elegidos()}));
+  const original=$('foto').files[0];
+  if(original!==fotoOriginal){fotoLista=await reducirFoto(original);fotoOriginal=original}
+  data.append('foto',fotoLista,fotoLista.name||'foto.jpg');
+  data.append('firma',await new Promise(ok=>cv.toBlob(ok,'image/png')),'firma.png');
+  return data;
+}
+async function enviar(url,data,mensaje){
+  let r;
+  try{r=await fetch(url,{method:'POST',body:data})}catch{throw Error('Sin conexión con el servidor. Vuelve a intentarlo.')}
+  if(!r.ok){const d=await r.json().catch(()=>({}));throw Error(typeof d.detail==='string'?d.detail:mensaje)}
+  return r;
+}
 function ocupado(v){$('submit').disabled=$('save').disabled=v}
-$('form').onsubmit=async e=>{e.preventDefault();const p=problema();if(p){$('status').textContent=p;return}ocupado(true);$('status').textContent='Validando evidencias y generando PDF…';try{const r=await enviar('/api/pdf-prueba',await datos(),'Datos inválidos');const url=URL.createObjectURL(await r.blob());const link=document.createElement('a');link.href=url;link.download='cargo-prueba.pdf';link.textContent='Descargar PDF de prueba';$('status').replaceChildren(document.createTextNode('Validado · No guardado. '),link);link.onclick=()=>setTimeout(()=>URL.revokeObjectURL(url),60000)}catch(err){$('status').textContent=err.message}finally{ocupado(false)}};
-$('save').onclick=async()=>{if(!$('form').reportValidity())return;const p=problema();if(p){$('status').textContent=p;return}ocupado(true);$('status').textContent='Guardando cargo…';try{const data=await datos();data.append('cargo_id',cargoId);const d=await (await enviar('/api/cargos',data,'Registro no confirmado')).json();const a=document.createElement('a');a.href=d.pdf;a.textContent='Abrir PDF';a.target='_blank';a.rel='noopener';const otro=document.createElement('button');otro.type='button';otro.textContent='Registrar otro cargo';otro.onclick=()=>{$('form').reset();location.reload()};$('status').replaceChildren(document.createTextNode('Cargo registrado. '),a,document.createTextNode(' '),otro)}catch(e){$('status').textContent=e.message;ocupado(false)}};</script><script>
-(async()=>{const status=document.getElementById('status');try{const r=await fetch('/api/listas',{cache:'no-store'});if(!r.ok)throw Error();const data=await r.json();const fields={};for(const id of ['coordinador','nombre','cadena']){const old=document.getElementById(id),s=document.createElement('select');s.id=id;s.required=true;old.replaceWith(s);fields[id]=s}function options(s,values){s.replaceChildren(new Option('Seleccionar',''));for(const v of [...new Set(values)].filter(Boolean).sort())s.add(new Option(v,v))}options(fields.coordinador,data.coordinadores);function dni(){document.getElementById('dni').value=fields.nombre.selectedOptions[0]?.dataset.dni||''}function filter(){const unicos=[...new Map(data.promotores.filter(p=>p.coordinador===fields.coordinador.value).map(p=>[p.nombre+'|'+p.dni,p])).values()].sort((a,b)=>a.nombre.localeCompare(b.nombre,'es'));options(fields.nombre,[]);for(const p of unicos){const homonimo=unicos.filter(x=>x.nombre===p.nombre).length>1;const o=new Option(homonimo?p.nombre+' · DNI '+p.dni:p.nombre,p.nombre);o.dataset.dni=p.dni;fields.nombre.add(o)}options(fields.cadena,[]);dni()}fields.coordinador.onchange=filter;fields.nombre.onchange=()=>{options(fields.cadena,data.cadenas);dni()};filter()}catch{status.textContent='No se pudo cargar INFORMACION desde Google Sheets.';$('submit').disabled=$('save').disabled=true}})();
-</script></html>
+function valido(){
+  if(!$('form').reportValidity())return false;
+  const p=problema();if(p)estado(p,'error');
+  return !p;
+}
+function enlace(texto,href){const a=document.createElement('a');a.textContent=texto;a.href=href;return a}
+$('form').onsubmit=async e=>{
+  e.preventDefault();if(!valido())return;
+  ocupado(true);estado('Generando vista previa…');
+  try{
+    const r=await enviar('/api/pdf-prueba',await datos(),'Datos inválidos');
+    const a=enlace('Descargar vista previa',URL.createObjectURL(await r.blob()));a.download='cargo-prueba.pdf';
+    estado('Todavía no se ha registrado. ');$('status').append(a);
+  }catch(err){estado(err.message,'error')}
+  finally{ocupado(false)}
+};
+$('save').onclick=async()=>{
+  if(!valido())return;
+  ocupado(true);estado('Guardando cargo…');
+  try{
+    const data=await datos();data.append('cargo_id',cargoId);
+    const d=await (await enviar('/api/cargos',data,'Registro no confirmado')).json();
+    const a=enlace('Abrir PDF',d.pdf);a.target='_blank';a.rel='noopener';
+    const otro=document.createElement('button');otro.type='button';otro.textContent='Registrar otro cargo';
+    otro.onclick=()=>{$('form').reset();location.reload()};
+    estado('Cargo registrado correctamente. ','bien');$('status').append(a,otro);
+  }catch(err){estado(err.message,'error');ocupado(false)}
+};
+</script>
+</html>

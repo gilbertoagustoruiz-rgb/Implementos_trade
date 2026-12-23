@@ -106,6 +106,8 @@ class GoogleFalso:
         self.archivos=[]
         self.filas=[]
         self.fallo=None
+        # Encabezados reales de la hoja, con sus espacios sobrantes.
+        self.encabezado="FECHA Y HORA|TIPO DE CARGO|NOMBRE COMPLETO|COORDINADOR|DNI|CADENA|PANTALÓN DRILL|TALLA - PANTALÓN DRILL|POLO ROJO |TALLA - POLO ROJO |CASACA|TALLA - CASACA|BOTAS DE SEGURIDAD|TALLA - BOTAS DE SEGURIDAD|PANTALÓN DE VESTIR|TALLA - PANTALÓN DE VESTIR|BLUSA O CAMISA |TALLA - BLUSA O CAMISA |SACO DE VESTIR|TALLA - SACO DE VESTIR|CORBATA|FOLDER ROJO PARAÍSO|FOTOCHECK CON LANYARD|CASCO BLANCO CON BARBIQUEJO|GUANTES DE SEGURIDAD|ARNÉS|MOTIVO|ENLACE PDF|TOTAL MONTO|FOTO DEL PROMOTOR".split("|")
         self.promotores=[["COORDINADOR","NOMBRE","DNI","CADENA"],["C","P","01234567","TOTTUS"]]
     def __call__(self,service,version): return self
     def spreadsheets(self): return self
@@ -120,7 +122,7 @@ class GoogleFalso:
         if fileId: return Llamada(lambda:{"name":"c","mimeType":"application/vnd.google-apps.folder","capabilities":{"canAddChildren":True}})
         if range is None: return Llamada(lambda:{"properties":{"title":"H"},"sheets":[{"properties":{"sheetId":7,"title":"REGISTRO DE CARGOS DIGITALES"}}]})
         if "INFORMACION" in range: values=self.promotores
-        elif range.endswith("!A1:AD1"): values=[["x"]*26+["MOTIVO","ENLACE PDF","TOTAL MONTO","FOTO DEL PROMOTOR"]]
+        elif range.endswith("!A1:AD1"): values=[self.encabezado]
         elif range.endswith("!AB2:AB"): values=[[f[27]] for f in self.filas]
         elif range.endswith("!A2:AD"): values=self.filas
         else: raise AssertionError(range)
@@ -266,3 +268,16 @@ def test_dni_de_la_hoja(celda,dni):
 def test_verificacion_de_google(client,falso):
     r=client.get("/api/google/check",auth=("admin","test-only")).json()
     assert r["registro"] and r["columnas_ok"] and r["folders_ok"] and r["promotores"]==1 and r["dni_invalidos"]==0
+
+def test_columnas_cambiadas_detienen_el_registro(client,falso):
+    falso.encabezado[6],falso.encabezado[8]=falso.encabezado[8],falso.encabezado[6]
+    assert registrar(client).status_code==409
+    assert not falso.filas and not falso.archivos
+
+def test_nombres_de_archivo(client,falso):
+    falso.promotores[1][1]="PÉREZ  LÓPEZ: ANA"
+    assert registrar(client,nombre="PÉREZ  LÓPEZ: ANA",contexto="DEVOLUCIÓN").status_code==200
+    assert sorted(f["name"] for f in falso.archivos)==["CARGO_DEVOLUCION_PÉREZ_LÓPEZ_ANA_01234567.pdf","FIRMA_PÉREZ_LÓPEZ_ANA_01234567.png","PÉREZ_LÓPEZ_ANA_01234567.jpg"]
+
+def test_estilos(client):
+    assert client.get("/estilo.css").headers["content-type"].startswith("text/css")
