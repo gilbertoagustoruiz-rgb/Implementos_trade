@@ -1,6 +1,12 @@
 from fastapi.testclient import TestClient
 from app import app
 import pytest
+# Render ejecuta las pruebas al construir con las variables reales del servicio; no deben influir en ellas.
+@pytest.fixture(autouse=True)
+def entorno_limpio(monkeypatch):
+    from app import REQUIRED
+    for k in REQUIRED+("APP_SECRET_KEY","ENABLE_CARGO_WRITES","ENABLE_OAUTH_SETUP","RUN_STORAGE_SMOKE_TEST"):
+        monkeypatch.delenv(k,raising=False)
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setenv("APP_SECRET_KEY","test-only")
